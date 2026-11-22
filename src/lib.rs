@@ -24,6 +24,7 @@ mod neumann_core;
 pub mod neumann_quad;
 mod nonconforming_quad;
 mod nonconforming_refinement;
+mod nonconforming_tetra;
 pub mod numerics;
 pub mod quad;
 pub mod quad_field;

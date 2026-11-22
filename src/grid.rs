@@ -9,6 +9,10 @@ pub use crate::nonconforming_quad::{
 pub use crate::nonconforming_refinement::{
     HangingNode, NonconformingMesh, NonconformingRefinement, NonconformingRefinementHistory,
 };
+pub use crate::nonconforming_tetra::{
+    NonconformingTetraMesh, NonconformingTetraRefinement, NonconformingTetraRefinementHistory,
+    TetraHangingNode,
+};
 pub use crate::refinement_history::RefinementHistory;
 use crate::{error, Result};
 use std::collections::{BTreeMap, BTreeSet};
