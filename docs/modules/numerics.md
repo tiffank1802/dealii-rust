@@ -86,3 +86,23 @@ The estimator indexes `mesh.vertices` directly and needs no `DofHandler`:
 `boundary_dofs`, and nonconforming DoFs come from the mesh. See
 [RFC-0002](../rfcs/0002-nonconforming-error-estimator/README.md) and
 [ADR-0005](../adr/0005-nonconforming-error-estimator.md).
+
+**Q1 nonconforming residual indicator:**
+`estimator::poisson_dirichlet_nonconforming_q1(mesh, solution, source)` provides
+the corresponding indicator for the active cells of a `NonconformingQuadMesh`,
+with the same `ResidualEstimate` and unchanged `estimator::mark_bulk`. Degree-five
+quadrature is used on both terms: `square_degree_5()` with the `BilinearMap`
+Jacobian for `∫f²`, and `line_degree_5()` for the normal flux, which varies on a
+non-affine Q1 edge even though the straight edge has a constant normal. An
+unsplit interior edge keeps the conforming two-cell jump. A split edge with one
+incident active cell is a coarse/fine interface root: its `edge_splits` leaves
+are walked to fine owners, charging the coarse side
+`0.5·L_master·l_leaf·jump²` and the fine side `0.5·l_leaf²·jump²`; a missing or
+duplicated fine owner is an `Err`, never a skipped jump. The caller must supply
+the **reconstructed** solution (every `mesh.hanging` rule satisfied to
+`1e-12·(1+max(|u[slave]|, |u[m0]|, |u[m1]|))` for that rule's three values)
+and the source closure again. This is an indicator, not a
+guaranteed bound: straight-edge Q1 geometry only, homogeneous Dirichlet, scalar
+unit diffusion, no 2:1 balancing, no 3D and no coarsening-error estimator. See
+[RFC-0004](../rfcs/0004-nonconforming-error-estimator-q1/README.md) and
+[ADR-0007](../adr/0007-nonconforming-error-estimator-q1.md).
