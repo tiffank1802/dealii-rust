@@ -219,7 +219,7 @@ module, two additive re-export lines, one test file and one solve example.
   or accepted duplication of the cross-product/area computation. Open
   consideration for RFC-0006, not a decision of this ADR.
 
-## Open question for RFC-0006
+## Open question for RFC-0006 — resolved by RFC-0006 / ADR-0009
 
 RFC-0006 / ADR-0009 must decide the tetrahedral residual indicator without
 changing this decision:
@@ -228,27 +228,27 @@ changing this decision:
   admits a closed-form term, or still requires face quadrature. Unlike the Q1
   case (`docs/adr/0007-nonconforming-error-estimator-q1.md:31-33,82-83`), the P1
   gradient per cell and the face normal are both constant; the volume term
-  still resamples the source with `tetra_degree_5()`.
+  still resamples the source with `tetra_degree_5()`. Resolved by RFC-0006 / ADR-0009.
 - The per-side scaling of a two-sided face jump, expressed with face areas
   rather than edge lengths (the 3D analog of
-  `docs/adr/0007-nonconforming-error-estimator-q1.md:92-96`).
+  `docs/adr/0007-nonconforming-error-estimator-q1.md:92-96`). Resolved by RFC-0006 / ADR-0009.
 - The exact incidence guards that pair a split root face with its four leaf
   sub-faces: a conforming "exactly two incident cells" predicate would skip
   every hanging interface, repeating the RFC-0002 §1 failure
   (`docs/rfcs/0002-nonconforming-error-estimator/README.md:43-54`) with four
   sub-faces instead of two sub-edges. Inconsistent incidence must be `Err`,
-  never a plausible number.
+  never a plausible number. Resolved by RFC-0006 / ADR-0009.
 - Which quadrature reference exercises a varying source, so that a constant
-  field cannot reduce the test to a weight sum and pass vacuously.
+  field cannot reduce the test to a weight sum and pass vacuously. Resolved by RFC-0006 / ADR-0009.
 - How an indicator-driven loop handles boundary-adjacent marks. An estimator
   will flag cells near the domain boundary, but the current step-8 solve marks
   interior cells only and rejects the boundary-slave intersection described in
   the Risks section before adding any Dirichlet rule. RFC-0006 must choose
   between (a) relaxing the guard to skip Dirichlet on boundary slaves whose
   chains terminate in Dirichlet masters, and (b) requiring interior-only
-  marking in the adaptive loop. This ADR does not decide between them.
+  marking in the adaptive loop. This ADR does not decide between them. Resolved by RFC-0006 / ADR-0009.
 
-This ADR deliberately leaves all five open.
+This ADR deliberately leaves all five open; all five are resolved by RFC-0006 / ADR-0009.
 
 ## Scope
 

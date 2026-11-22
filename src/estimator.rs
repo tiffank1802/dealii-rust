@@ -8,6 +8,13 @@ use crate::quad::BilinearMap;
 use crate::quadrature::{line_degree_5, square_degree_5, triangle_degree_5, QuadraturePoint};
 use crate::{error, Result};
 
+// Additive imports for the tetrahedral estimator (RFC-0006 §6); the four
+// existing functions in this file stay byte-identical.
+use crate::base::Point3;
+use crate::grid::NonconformingTetraMesh;
+use crate::quadrature::tetra_degree_5;
+use crate::tetra::AffineTet;
+
 /// Cellwise indicators and their root-sum-square global value.
 #[derive(Debug, Clone)]
 pub struct ResidualEstimate {
@@ -971,6 +978,538 @@ pub fn mark_bulk(indicators: &[f64], theta: f64) -> Result<Vec<CellId>> {
         marked.push(CellId(i));
     }
     Ok(marked)
+}
+
+// ---------------------------------------------------------------------------
+// Additive tetrahedral estimator (RFC-0006 §4, §6; ADR-0009 D1-D5). Everything
+// in this block is private except the public function below; no new re-export,
+// no public tetra geometry helper and no change to `src/tetra.rs`.
+// ---------------------------------------------------------------------------
+
+/// Canonical key of a triangular face, matching `NonconformingTetraMesh`.
+fn tetra_face_key(mut face: [VertexId; 3]) -> [VertexId; 3] {
+    face.sort();
+    face
+}
+
+fn tetra_point_finite(p: Point3) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+
+/// Private `(unit_normal, area)` of a flat triangular face.
+///
+/// Split sub-faces have no `BoundaryFaceId`, so the conforming
+/// `tetra::BoundaryFaceGeometry` cannot be reused here (RFC-0006 §5(b)).
+fn tetra_face_geometry(face: [Point3; 3]) -> Result<([f64; 3], f64)> {
+    if face.iter().any(|p| !tetra_point_finite(*p)) {
+        return Err(error("nonfinite tetrahedral face vertex"));
+    }
+    let [a, b, c] = face;
+    let ab = [b.x - a.x, b.y - a.y, b.z - a.z];
+    let ac = [c.x - a.x, c.y - a.y, c.z - a.z];
+    let normal = [
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    ];
+    let length = normal[0].hypot(normal[1]).hypot(normal[2]);
+    if !length.is_finite() || length <= 0.0 {
+        return Err(error("degenerate tetrahedral face"));
+    }
+    Ok((
+        [normal[0] / length, normal[1] / length, normal[2] / length],
+        0.5 * length,
+    ))
+}
+
+/// Longest physical edge of a tetrahedral cell (four points) or face (three).
+fn tetra_longest_edge(points: &[Point3]) -> Result<f64> {
+    let mut longest: f64 = 0.0;
+    for i in 0..points.len() {
+        for j in i + 1..points.len() {
+            if !tetra_point_finite(points[i]) || !tetra_point_finite(points[j]) {
+                return Err(error("nonfinite tetrahedral vertex"));
+            }
+            let p = points[i];
+            let q = points[j];
+            let length = (q.x - p.x).hypot(q.y - p.y).hypot(q.z - p.z);
+            if !length.is_finite() || length <= 0.0 {
+                return Err(error("invalid tetrahedral edge length"));
+            }
+            longest = longest.max(length);
+        }
+    }
+    if !longest.is_finite() || longest <= 0.0 {
+        return Err(error("invalid tetrahedral diameter"));
+    }
+    Ok(longest)
+}
+
+/// Immediate master face key of an active face that contains edge midpoints.
+///
+/// A face made only of original vertices returns `None`, so the legal
+/// non-converse (three split edges, no `face_splits` entry) stays unsplit and
+/// error-free. A face whose midpoints do not expand to exactly three vertices
+/// belongs to a deeper chain; the iterative walk in step 2 handles it, so this
+/// one-level check deliberately declines to guess rather than rejecting it.
+fn tetra_face_master(
+    face: [VertexId; 3],
+    parents: &BTreeMap<VertexId, (VertexId, VertexId)>,
+) -> Result<Option<[VertexId; 3]>> {
+    let mut candidates = BTreeSet::new();
+    let mut has_midpoint = false;
+    for &vertex in &face {
+        match parents.get(&vertex) {
+            Some(&(first, second)) => {
+                has_midpoint = true;
+                candidates.insert(first);
+                candidates.insert(second);
+            }
+            None => {
+                candidates.insert(vertex);
+            }
+        }
+    }
+    if !has_midpoint || candidates.len() != 3 {
+        return Ok(None);
+    }
+    let master: Vec<VertexId> = candidates.into_iter().collect();
+    Ok(Some([master[0], master[1], master[2]]))
+}
+
+/// One pending split-face expansion in the iterative tetrahedral leaf walk.
+///
+/// `coarse` and `master_length` come from the closest processed ancestor when a
+/// split face has no incident active cell: deeper leaves of the same interface
+/// are still coarse/fine against that ancestor's coarse cell (RFC-0006 §4).
+struct TetraSplitTask {
+    face: [VertexId; 3],
+    coarse: Option<usize>,
+    master_length: Option<f64>,
+}
+
+/// Midpoints of a split face's three canonical edges from the reciprocal maps.
+fn tetra_split_midpoints(
+    face: [VertexId; 3],
+    mesh: &NonconformingTetraMesh,
+) -> Result<[VertexId; 3]> {
+    let edges = [(face[0], face[1]), (face[1], face[2]), (face[2], face[0])];
+    let mut midpoints = [VertexId(0); 3];
+    for (slot, &(a, b)) in edges.iter().enumerate() {
+        let key = edge_key(a, b);
+        let midpoint = mesh
+            .edge_splits
+            .get(&key)
+            .ok_or_else(|| error("split tetrahedral face is missing an edge split"))?;
+        if mesh.edge_midpoint_parents.get(midpoint) != Some(&key) {
+            return Err(error(
+                "split tetrahedral face midpoint has no matching parents",
+            ));
+        }
+        midpoints[slot] = *midpoint;
+    }
+    if midpoints[0] == midpoints[1] || midpoints[0] == midpoints[2] || midpoints[1] == midpoints[2]
+    {
+        return Err(error("degenerate tetrahedral split-face midpoints"));
+    }
+    Ok(midpoints)
+}
+
+/// The four sub-faces of a split face in canonical refinement order
+/// (`src/tetra_refinement.rs:134`, RFC-0005 §4). No centroid is ever created.
+fn tetra_split_children(face: [VertexId; 3], midpoints: [VertexId; 3]) -> [[VertexId; 3]; 4] {
+    [
+        [face[0], midpoints[0], midpoints[2]],
+        [midpoints[0], face[1], midpoints[1]],
+        [midpoints[2], midpoints[1], face[2]],
+        [midpoints[0], midpoints[1], midpoints[2]],
+    ]
+}
+
+/// The four canonical sub-faces of a split face (RFC-0005 §4, D5).
+///
+/// Only reciprocal split maps are required: `tetra_split_midpoints` checks that
+/// each root edge has a midpoint whose inverse points back to that edge, and
+/// `mesh.validate()` re-checks the public maps at the estimator entry. No
+/// matching `hanging` rule is demanded. `discover_hanging`
+/// (`src/nonconforming_tetra.rs:1032-1035`) roots constraints only from edges of
+/// active cells, so a midpoint shared exclusively by fine cells is legitimately
+/// free once both face neighbours are refined; requiring a rule there would
+/// reject exactly the conforming whole-patch refinement the estimator must
+/// charge. A midpoint that is still a slave of a third edge-neighbour is also
+/// accepted without changing the charge.
+fn tetra_split_leaves(
+    face: [VertexId; 3],
+    mesh: &NonconformingTetraMesh,
+) -> Result<[[VertexId; 3]; 4]> {
+    Ok(tetra_split_children(
+        face,
+        tetra_split_midpoints(face, mesh)?,
+    ))
+}
+
+/// Residual indicator for the active cells of a nonconforming affine P1 tetrahedral mesh.
+///
+/// `cell_indicators[i]` belongs to `CellId(i)` in `mesh.cells` order and
+/// `global_indicator` is their root sum square, exactly as in the frozen
+/// estimators. The volume term resamples the source with `tetra_degree_5()`;
+/// the flat-face jump is closed form because P1 gradients and face normals are
+/// constant. An unsplit two-owner face charges `0.5*h_F*A_F*jump²` per side.
+/// Split faces are rooted only in `mesh.face_splits`; three split edges without
+/// such an entry are accepted as an unsplit face. A split root with no incident
+/// coarse cell and terminal leaves with two fine owners is legal conforming
+/// refinement: both owners are charged symmetrically with `0.5*h_leaf*A_leaf*jump²`.
+/// A one-owner hanging leaf keeps the asymmetric `½H_master`/`½h_leaf` charge,
+/// and an exterior leaf has no jump. Every truly inconsistent incidence is an
+/// `Err`, never a skipped contribution.
+///
+/// The caller must pass the **reconstructed** solution: every `mesh.hanging`
+/// rule is checked against `0.5*(u_m0 + u_m1)` with a scaled tolerance. The
+/// solution is never repaired here, so a bad solve cannot be masked.
+///
+/// Split faces are expanded iteratively from `face_splits` through nested
+/// leaves with visited sets, so unbalanced chains terminate and no leaf is
+/// charged twice. The outermost coarse owner and its master diameter are
+/// inherited by deeper leaves of the same interface.
+pub fn poisson_dirichlet_nonconforming_tetra<F>(
+    mesh: &NonconformingTetraMesh,
+    solution: &[f64],
+    source: F,
+) -> Result<ResidualEstimate>
+where
+    F: Fn(Point3) -> f64,
+{
+    // Public fields are caller-mutable: re-validate at every entry point.
+    mesh.validate()?;
+    if solution.len() != mesh.vertices.len() || solution.iter().any(|v| !v.is_finite()) {
+        return Err(error("invalid solution vector"));
+    }
+
+    // Reconstructed-vector contract: check, never rebuild, the affine average.
+    for rule in &mesh.hanging {
+        let slave = solution[rule.vertex.0];
+        let first = solution[rule.masters[0].0];
+        let second = solution[rule.masters[1].0];
+        let average = 0.5 * (first + second);
+        if !average.is_finite() {
+            return Err(error("nonfinite hanging node constraint value"));
+        }
+        let scale = 1.0 + slave.abs().max(first.abs()).max(second.abs());
+        if (slave - average).abs() > 1e-12 * scale {
+            return Err(error("solution does not satisfy hanging node constraints"));
+        }
+    }
+
+    // Preflight the source as in the frozen Q1 estimator: a globally bad input
+    // is rejected before any plausible-looking accumulation can happen.
+    for &point in &mesh.vertices {
+        if !source(point).is_finite() {
+            return Err(error("source function returned a nonfinite value"));
+        }
+    }
+
+    let quadrature = tetra_degree_5();
+    let mut squared = vec![0.0; mesh.cells.len()];
+    let mut gradients = Vec::with_capacity(mesh.cells.len());
+    for (i, cell) in mesh.cells.iter().enumerate() {
+        let points = [
+            mesh.vertices[cell[0].0],
+            mesh.vertices[cell[1].0],
+            mesh.vertices[cell[2].0],
+            mesh.vertices[cell[3].0],
+        ];
+        let mapping = AffineTet::new(points)?;
+        let determinant = mapping.determinant();
+        if !determinant.is_finite() || determinant <= 0.0 {
+            return Err(error("invalid tetrahedral determinant"));
+        }
+        let basis_gradients = mapping.gradients();
+        let mut grad = [0.0; 3];
+        for j in 0..4 {
+            for (d, value) in grad.iter_mut().enumerate() {
+                *value += solution[cell[j].0] * basis_gradients[j][d];
+            }
+        }
+        if grad.iter().any(|v| !v.is_finite()) {
+            return Err(error("nonfinite solution gradient"));
+        }
+        let diameter = tetra_longest_edge(&points)?;
+
+        let mut integral = 0.0;
+        for sample in &quadrature {
+            let physical = mapping.map(sample.point)?;
+            if !tetra_point_finite(physical) {
+                return Err(error("nonfinite mapped quadrature point"));
+            }
+            let value = source(physical);
+            if !value.is_finite() {
+                return Err(error("source function returned a nonfinite value"));
+            }
+            let term = value * value * determinant * sample.weight;
+            if !term.is_finite() {
+                return Err(error("nonfinite tetrahedral volume sample"));
+            }
+            integral += term;
+            if !integral.is_finite() {
+                return Err(error("nonfinite tetrahedral volume integral"));
+            }
+        }
+        if integral < 0.0 {
+            return Err(error("negative tetrahedral volume integral"));
+        }
+        let contribution = diameter * diameter * integral;
+        if !contribution.is_finite() || contribution < 0.0 {
+            return Err(error("nonfinite tetrahedral volume contribution"));
+        }
+        squared[i] = contribution;
+        gradients.push(grad);
+    }
+
+    // Canonical face incidence over active cells, including split roots (key
+    // may have one coarse owner) and split leaves (one fine owner each).
+    let mut faces: BTreeMap<[VertexId; 3], Vec<usize>> = BTreeMap::new();
+    for (i, cell) in mesh.cells.iter().enumerate() {
+        for omit in 0..4 {
+            let key = tetra_face_key([
+                cell[(omit + 1) % 4],
+                cell[(omit + 2) % 4],
+                cell[(omit + 3) % 4],
+            ]);
+            let incident = faces.entry(key).or_default();
+            if incident.contains(&i) {
+                return Err(error("cell repeats a tetrahedral face"));
+            }
+            incident.push(i);
+            if incident.len() > 2 {
+                return Err(error("tetrahedral face has more than two incident cells"));
+            }
+        }
+    }
+
+    // An active face built from edge midpoints must descend from an explicit
+    // face_splits root. Removing that root is a malformed mesh, not an exterior
+    // face; an unsplit face with three split edges has no midpoint vertices and
+    // is deliberately not inspected here.
+    for &key in faces.keys() {
+        if let Some(master) = tetra_face_master(key, &mesh.edge_midpoint_parents)? {
+            if !mesh.face_splits.contains(&master) {
+                return Err(error(&format!(
+                    "orphan tetrahedral split-face leaf: master face {:?} is absent from face_splits",
+                    master
+                )));
+            }
+        }
+    }
+
+    // Keep the two-incidence split-root guard on every key, including a stale
+    // key that the walk below never reaches because its children are also
+    // recorded as split faces.
+    for &face in &mesh.face_splits {
+        if faces
+            .get(&face)
+            .map_or(false, |incident| incident.len() > 1)
+        {
+            return Err(error(
+                "split tetrahedral face has two incident active cells",
+            ));
+        }
+    }
+
+    // A face that is a child of another recorded split face is not an
+    // independent root: expanding it twice would double-charge its leaves and
+    // would lose the coarse owner inherited from the outermost interface.
+    let mut nested_faces = BTreeSet::new();
+    for &face in &mesh.face_splits {
+        let midpoints = tetra_split_midpoints(face, mesh)?;
+        for child in tetra_split_children(face, midpoints) {
+            let key = tetra_face_key(child);
+            if mesh.face_splits.contains(&key) {
+                nested_faces.insert(key);
+            }
+        }
+    }
+    let mut pending: Vec<TetraSplitTask> = mesh
+        .face_splits
+        .iter()
+        .filter(|face| !nested_faces.contains(*face))
+        .map(|&face| TetraSplitTask {
+            face,
+            coarse: None,
+            master_length: None,
+        })
+        .collect();
+    let mut expanded: BTreeSet<[VertexId; 3]> = BTreeSet::new();
+    let mut charged_leaves: BTreeSet<[VertexId; 3]> = BTreeSet::new();
+
+    while let Some(task) = pending.pop() {
+        if !expanded.insert(task.face) {
+            return Err(error("split tetrahedral face reached by two root walks"));
+        }
+        let incident = faces.get(&task.face).map(Vec::as_slice).unwrap_or(&[]);
+        if incident.len() > 1 {
+            return Err(error(
+                "split tetrahedral face has two incident active cells",
+            ));
+        }
+        let face_points = [
+            mesh.vertices[task.face[0].0],
+            mesh.vertices[task.face[1].0],
+            mesh.vertices[task.face[2].0],
+        ];
+        tetra_face_geometry(face_points)?;
+        let face_length = tetra_longest_edge(&face_points)?;
+        let (coarse, master_length) = match incident.first() {
+            Some(&cell) => (Some(cell), Some(face_length)),
+            None => (task.coarse, task.master_length),
+        };
+
+        // `coarse` is inherited from the nearest active ancestor, or stays None
+        // when both face neighbours were refined. It is the discriminator in
+        // the terminal-leaf taxonomy below: two owners with None are legal
+        // conforming fine/fine leaves, two owners with Some are an Err.
+        for raw in tetra_split_leaves(task.face, mesh)? {
+            let leaf = tetra_face_key(raw);
+            if mesh.face_splits.contains(&leaf) {
+                pending.push(TetraSplitTask {
+                    face: leaf,
+                    coarse,
+                    master_length,
+                });
+                continue;
+            }
+            if !charged_leaves.insert(leaf) {
+                return Err(error("split-face leaf is charged by more than one root"));
+            }
+            let leaf_cells = faces.get(&leaf).ok_or_else(|| {
+                error(&format!(
+                    "split-face leaf {:?} has no incident active cell",
+                    leaf
+                ))
+            })?;
+            let leaf_points = [
+                mesh.vertices[leaf[0].0],
+                mesh.vertices[leaf[1].0],
+                mesh.vertices[leaf[2].0],
+            ];
+            let (normal, area) = tetra_face_geometry(leaf_points)?;
+            let leaf_length = tetra_longest_edge(&leaf_points)?;
+            match leaf_cells.len() {
+                1 => {
+                    let fine = leaf_cells[0];
+                    // An exterior split face has no coarse owner: its leaf is
+                    // a boundary face with one incident cell and no jump term,
+                    // just like a one-incidence unsplit face. A coarse/fine
+                    // interface keeps the asymmetric per-side charging.
+                    if let (Some(coarse), Some(master_length)) = (coarse, master_length) {
+                        if fine == coarse {
+                            return Err(error("split-face leaf is incident to its coarse owner"));
+                        }
+                        let jump = (gradients[coarse][0] - gradients[fine][0]) * normal[0]
+                            + (gradients[coarse][1] - gradients[fine][1]) * normal[1]
+                            + (gradients[coarse][2] - gradients[fine][2]) * normal[2];
+                        if !jump.is_finite() {
+                            return Err(error("nonfinite tetrahedral interface jump"));
+                        }
+                        let square = jump * jump;
+                        let coarse_charge = 0.5 * master_length * area * square;
+                        let fine_charge = 0.5 * leaf_length * area * square;
+                        if !coarse_charge.is_finite() || !fine_charge.is_finite() {
+                            return Err(error("nonfinite tetrahedral interface indicator"));
+                        }
+                        squared[coarse] += coarse_charge;
+                        squared[fine] += fine_charge;
+                        if !squared[coarse].is_finite() || !squared[fine].is_finite() {
+                            return Err(error("nonfinite tetrahedral residual indicator"));
+                        }
+                    }
+                }
+                2 if coarse.is_none() => {
+                    // Both face neighbours were refined: the persistent split
+                    // key has no active coarse owner and this terminal leaf has
+                    // two fine owners. It is a legal conforming interface, not
+                    // an Err. The jump between the two fine gradients is real
+                    // and must not be zeroed (RFC-0002 §1). Charge both owners
+                    // symmetrically with the leaf's own longest edge.
+                    let left = leaf_cells[0];
+                    let right = leaf_cells[1];
+                    let jump = (gradients[left][0] - gradients[right][0]) * normal[0]
+                        + (gradients[left][1] - gradients[right][1]) * normal[1]
+                        + (gradients[left][2] - gradients[right][2]) * normal[2];
+                    if !jump.is_finite() {
+                        return Err(error("nonfinite tetrahedral interface jump"));
+                    }
+                    let charge = 0.5 * leaf_length * area * jump * jump;
+                    if !charge.is_finite() {
+                        return Err(error("nonfinite tetrahedral interface indicator"));
+                    }
+                    squared[left] += charge;
+                    squared[right] += charge;
+                    if !squared[left].is_finite() || !squared[right].is_finite() {
+                        return Err(error("nonfinite tetrahedral residual indicator"));
+                    }
+                }
+                2 => {
+                    return Err(error(&format!(
+                        "split-face leaf {:?} must have exactly one incident active cell while its coarse owner is active",
+                        leaf
+                    )));
+                }
+                _ => {
+                    return Err(error(&format!(
+                        "split-face leaf {:?} must have one or two incident active cells",
+                        leaf
+                    )));
+                }
+            }
+        }
+    }
+
+    // Ordinary unsplit interior faces keep the conforming closed-form term.
+    // A one-incidence unsplit face is exterior: no jump and no error. Terminal
+    // split leaves were already charged by the root walk above (asymmetric for
+    // a hanging leaf, symmetric for a two-owner conforming leaf); skipping them
+    // here avoids charging that jump twice now that a leaf may have two owners.
+    for (key, incident) in &faces {
+        if mesh.face_splits.contains(key) || charged_leaves.contains(key) || incident.len() != 2 {
+            continue;
+        }
+        let points = [
+            mesh.vertices[key[0].0],
+            mesh.vertices[key[1].0],
+            mesh.vertices[key[2].0],
+        ];
+        let (normal, area) = tetra_face_geometry(points)?;
+        let length = tetra_longest_edge(&points)?;
+        let left = incident[0];
+        let right = incident[1];
+        let jump = (gradients[left][0] - gradients[right][0]) * normal[0]
+            + (gradients[left][1] - gradients[right][1]) * normal[1]
+            + (gradients[left][2] - gradients[right][2]) * normal[2];
+        if !jump.is_finite() {
+            return Err(error("nonfinite tetrahedral face jump"));
+        }
+        let charge = 0.5 * length * area * jump * jump;
+        if !charge.is_finite() {
+            return Err(error("nonfinite tetrahedral face indicator"));
+        }
+        squared[left] += charge;
+        squared[right] += charge;
+        if !squared[left].is_finite() || !squared[right].is_finite() {
+            return Err(error("nonfinite tetrahedral residual indicator"));
+        }
+    }
+
+    if squared.iter().any(|x| !x.is_finite() || *x < 0.0) {
+        return Err(error("nonfinite residual indicator"));
+    }
+    let sum: f64 = squared.iter().sum();
+    if !sum.is_finite() {
+        return Err(error("nonfinite global residual indicator"));
+    }
+    Ok(ResidualEstimate {
+        cell_indicators: squared.into_iter().map(f64::sqrt).collect(),
+        global_indicator: sum.sqrt(),
+    })
 }
 
 #[cfg(test)]

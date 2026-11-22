@@ -32,6 +32,11 @@ on a seam to its right in the merge order below.
 | `assembly` | Local/global assembly of diffusion-reaction, Neumann handling, error estimation, field evaluation/projection, integrators | `grid`, `fe`, `dofs`, `lac` | `elliptic.rs`, `elliptic_quad.rs`, `elliptic_tetra.rs`, `integrators.rs`, `numerics.rs`, `field.rs`, `quad_field.rs`, `tetra_field.rs`, `estimator.rs`, `neumann.rs`, `neumann_quad.rs`, `neumann3d.rs`, `neumann_core.rs` | Split by cell family to reduce conflicts; sequential COO then CSR; Dirichlet eliminates rows and columns |
 | `io` | VTK export, Gmsh import (4.1/2.2), comparison harness I/O | `grid`, `fe`, `dofs`, `lac` | `vtk.rs`, `gmsh.rs`, `gmsh22.rs` | Limited, validated subsets; provenance per ADR-0002; no mandatory native deps |
 
+The additive tetrahedral estimator (RFC-0006 / ADR-0009) adds one function to
+`src/estimator.rs`, which `assembly` already owns; it introduces no seam,
+typed-ID or dependency change. `grid` already lists `src/nonconforming_tetra.rs`
+(RFC-0005 / ADR-0008).
+
 ## Ownership rules
 
 1. **One owner per seam.** A change to a seam's public (`pub`) API requires an ADR or RFC entry before merge.

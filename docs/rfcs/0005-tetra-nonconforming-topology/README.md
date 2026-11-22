@@ -451,6 +451,9 @@ either restricted to interior marks or the guard is relaxed to skip Dirichlet
 on boundary slaves whose chains terminate in Dirichlet masters. ADR-0008
 records these questions without choosing an answer.
 
+> **Resolved by [RFC-0006](../0006-tetra-nonconforming-error-estimator/README.md)
+> / [ADR-0009](../../adr/0009-tetra-nonconforming-error-estimator.md).**
+
 ## Decision
 
 **Accepted** on 2026-11-22 as the basis for
