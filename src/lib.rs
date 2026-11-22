@@ -1,6 +1,7 @@
 //! Small, safe finite-element building blocks inspired by deal.II.
 //!
 //! The current scope is serial, scalar P1 triangles and tetrahedra and Q1 quadrilaterals.
+//! Hexahedral Q1 3D support is in progress (RFC-0007 / ADR-0010).
 //! It is not yet a replacement for deal.II.
 #![forbid(unsafe_code)]
 
@@ -8,6 +9,7 @@ pub mod base;
 pub mod constraints;
 pub mod dofs;
 pub mod elliptic;
+pub mod elliptic_hex;
 pub mod elliptic_quad;
 pub mod elliptic_tetra;
 pub mod estimator;
@@ -15,6 +17,8 @@ pub mod fe;
 pub mod field;
 pub mod gmsh;
 pub mod grid;
+pub mod hex;
+mod hex_refinement;
 pub mod integrators;
 pub mod lac;
 mod local_refinement;

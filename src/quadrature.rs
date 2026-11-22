@@ -106,6 +106,35 @@ pub struct QuadraturePoint3 {
     pub weight: f64,
 }
 
+/// Tensor product of the three-point Gauss rule on `[0,1]³`.
+/// Exact for polynomials of degree at most five in each coordinate.
+pub fn hex_degree_5() -> [QuadraturePoint3; 27] {
+    let q = line_degree_5();
+    let mut result = [QuadraturePoint3 {
+        point: crate::base::Point3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        weight: 0.0,
+    }; 27];
+    for i in 0..3 {
+        for j in 0..3 {
+            for k in 0..3 {
+                result[9 * i + 3 * j + k] = QuadraturePoint3 {
+                    point: crate::base::Point3 {
+                        x: q[i].point,
+                        y: q[j].point,
+                        z: q[k].point,
+                    },
+                    weight: q[i].weight * q[j].weight * q[k].weight,
+                };
+            }
+        }
+    }
+    result
+}
+
 /// A 4×4×4 Gauss-Duffy rule on `x,y,z >= 0`, `x+y+z <= 1`.
 /// The weights sum to 1/6 and polynomials of total degree ≤ 5 are
 /// integrated exactly in exact arithmetic. This rule favors simplicity over

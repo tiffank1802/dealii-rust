@@ -37,6 +37,14 @@ The additive tetrahedral estimator (RFC-0006 / ADR-0009) adds one function to
 typed-ID or dependency change. `grid` already lists `src/nonconforming_tetra.rs`
 (RFC-0005 / ADR-0008).
 
+The hexahedral Q1 decision (RFC-0007 / ADR-0010) is additive to the same seams:
+`src/hex.rs` (trilinear geometry and `HexMesh`) joins `grid`, `hex_degree_5()`
+in `src/quadrature.rs` joins `fe`, `src/hex_refinement.rs` (conforming
+eight-child refinement) joins `grid`, `src/nonconforming_hex.rs` (local
+refinement, hanging constraints) joins `grid`, and `src/elliptic_hex.rs`
+(conforming Q1 volume assembly) joins `assembly`. No seam, typed-ID, trait or
+dependency change is introduced; the estimator remains separately planned.
+
 ## Ownership rules
 
 1. **One owner per seam.** A change to a seam's public (`pub`) API requires an ADR or RFC entry before merge.

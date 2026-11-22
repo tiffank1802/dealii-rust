@@ -56,5 +56,5 @@ Les tests couvrent les 256 sélections d’un petit maillage, les frontières et
 
 1. Exécuter et valider le protocole de comparaison Q1 avec deal.II, puis l’étendre à des problèmes et maillages plus riches.
 2. Étendre et tester l’interopérabilité au-delà du sous-ensemble Gmsh actuel.
-3. Généraliser la topologie et les contraintes non conformes aux autres types de cellules (Q1/3D) et ajouter un estimateur d’erreur associé, avant l’adaptation `hp`.
+3. Généraliser la topologie et les contraintes non conformes aux autres types de cellules (Q1/3D) et ajouter un estimateur d’erreur associé, avant l’adaptation `hp`. La décision est enregistrée dans [RFC-0007](rfcs/0007-hex-q1-nonconforming-topology/README.md) / [ADR-0010](adr/0010-hex-q1-nonconforming-topology.md) : plan 007 (fondation conforme hexaédrique), plan 008 (topologie et contraintes non conformes), puis plan 009 (estimateur, RFC-0008 / ADR-0011 planifiés, non commandé).
 4. Mesurer les performances et évaluer les backends et préconditionneurs complémentaires en fonction de besoins concrets.
