@@ -22,6 +22,7 @@ pub mod neumann;
 pub mod neumann3d;
 mod neumann_core;
 pub mod neumann_quad;
+mod nonconforming_quad;
 mod nonconforming_refinement;
 pub mod numerics;
 pub mod quad;
