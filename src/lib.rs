@@ -28,6 +28,8 @@ pub mod hp_hex;
 pub mod integrators;
 pub mod lac;
 mod local_refinement;
+pub mod matrix_free;
+pub mod matrix_free_hex;
 pub mod multigrid;
 pub mod neumann;
 pub mod neumann3d;

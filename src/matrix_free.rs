@@ -381,8 +381,7 @@ impl MatrixFreeLaplaceQuad {
                         let vy = self.shape[qy * m + iy];
                         let dy = self.grad[qy * m + iy];
                         let idx = qy * m + ix;
-                        sum +=
-                            (vy * vy) * a00[idx] + (vy * dy) * a01[idx] + (dy * dy) * a11[idx];
+                        sum += (vy * vy) * a00[idx] + (vy * dy) * a01[idx] + (dy * dy) * a11[idx];
                     }
                     diag[dst_dofs[ix]] += sum;
                 }
@@ -487,13 +486,7 @@ impl MatrixFreeLaplaceQuad {
         let mut scratch = ApplyScratch::new(self.n_1d * self.n_1d, self.n_1d, self.n_q);
 
         for iteration in 1..=options.max_iterations {
-            self.apply_constrained(
-                &p,
-                &is_constrained,
-                &mut masked,
-                &mut ap,
-                &mut scratch,
-            )?;
+            self.apply_constrained(&p, &is_constrained, &mut masked, &mut ap, &mut scratch)?;
             let curvature = dot(&p, &ap);
             if !curvature.is_finite() || curvature <= 0.0 {
                 return Err(error("CG breakdown: nonpositive or nonfinite curvature"));
@@ -511,13 +504,7 @@ impl MatrixFreeLaplaceQuad {
                 return Err(error("CG breakdown: nonfinite residual"));
             }
             if next.sqrt() <= threshold {
-                self.apply_constrained(
-                    &x,
-                    &is_constrained,
-                    &mut masked,
-                    &mut ap,
-                    &mut scratch,
-                )?;
+                self.apply_constrained(&x, &is_constrained, &mut masked, &mut ap, &mut scratch)?;
                 for i in 0..n {
                     true_r[i] = b_eff[i] - ap[i];
                 }
