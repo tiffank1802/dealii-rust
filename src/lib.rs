@@ -7,6 +7,7 @@
 
 pub mod algorithms;
 pub mod base;
+pub mod block_lac;
 pub mod constraints;
 pub mod dg;
 pub mod dofs;
@@ -28,9 +29,11 @@ pub mod hp_hex;
 pub mod integrators;
 pub mod lac;
 mod local_refinement;
+pub mod mapping_q;
 pub mod matrix_free;
 pub mod matrix_free_hex;
 pub mod multigrid;
+pub mod nedelec;
 pub mod neumann;
 pub mod neumann3d;
 mod neumann_core;
