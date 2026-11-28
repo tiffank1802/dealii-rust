@@ -15,10 +15,10 @@
       "model": "opencode/big-pickle"
     },
     "carter-engineer": {
-      "model": "opencode/big-pickle"
+      "model": "openai/gpt-5"
     },
     "carter-engineer-local": {
-      "model": "opencode/big-pickle"
+      "model": "anthropic/claude-sonnet-5-5"
     },
     "carter-devops": {
       "model": "opencode/big-pickle"

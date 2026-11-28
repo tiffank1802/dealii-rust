@@ -2,7 +2,7 @@
 
 [Index des fiches](README.md) · [Plan global](../PLAN_MODULES_DEALII.md) · [En-têtes amont](https://github.com/dealii/dealii/tree/1d230ad0be5ab2a3913cf4de8187301430721ed5/include/deal.II/fe)
 
-**Statut :** P1 triangulaire et tétraédrique et premier parcours Q1 quadrilatère expérimentaux ; voir le [README](../../README.md) pour le périmètre et la validation. Les extensions et noms ci-dessous restent des propositions.
+**Statut :** implémentation expérimentale et séquentielle couvrant P1/Q1, ordre supérieur scalaire (`high_order`), champs vectoriels $Q_p$ (`fe_system`), DG `FE_DGQ` 2D (`dg`) et ordre variable `hp`/`hp_hex` ; voir le [README](../../README.md) et le [rapport d’avancement](../RAPPORT_AVANCEMENT.md) pour le périmètre et la validation. Les extensions non encore livrées ci-dessous restent des propositions.
 
 ## Relations et contrats
 
@@ -36,8 +36,16 @@ Les fichiers amont cités sont des repères fonctionnels représentatifs, pas un
 - `values` : pré-calculer points physiques, valeurs, gradients et `JxW` sans supposer que les gradients seront constants pour tous les futurs mappings. Vérifier tailles entre règle et résultats ; borner les indices.
 - **Tests ciblés :** identité et triangle transformé, partition de l’unité, gradients physiques exacts et intégrale de 1 égale à l’aire ; quadrature plus précise pour le membre droit non polynomial et les erreurs.
 
-**État Q1 partiel :** `quad` fournit formes, gradients, mapping bilinéaire au point et assemblage Poisson avec quadrature 3×3. Patch affine et convergence sur maillages déformés sont testés. Les conditions mixtes, Neumann pur, l’assemblage diffusion-réaction, la prolongation sur raffinement uniforme, l’interpolation, la projection L² et l’évaluation ponctuelle Q1 sont disponibles ; les champs vectoriels restent à faire.
+**État Q1 partiel :** `quad` fournit formes, gradients, mapping bilinéaire au point et assemblage Poisson avec quadrature 3×3. Patch affine et convergence sur maillages déformés sont testés. Les conditions mixtes, Neumann pur, l’assemblage diffusion-réaction, la prolongation sur raffinement uniforme, l’interpolation, la projection L² et l’évaluation ponctuelle Q1 sont disponibles ; pour les champs vectoriels $Q_p$ 2D, voir `fe_system` ci-dessous (les champs vectoriels 3D ou simpliciaux et les familles H(div)/H(curl) restent à faire).
 
 **État tétraèdre P1 :** `tetra` propose un mapping affine 3D avec orientation positive, des gradients constants et Poisson-Dirichlet avec quadrature de degré 5. Les conditions mixtes, Neumann pur, l’assemblage diffusion-réaction à coefficients variables et le transfert P1 sur raffinement uniforme sont disponibles.
 
+**État ordre supérieur (`high_order`) :** `FeQ2d` ($Q_p$ 2D) et `FeQ3d` ($Q_p$ 3D) de degré arbitraire sur nœuds de Gauss-Lobatto, `FeSimplexP2d`/`FeSimplexP3d` ($P_1, P_2, P_3$), quadratures `gauss_legendre_1d` / `gauss_lobatto_1d` dérivées de zéro, numérotation globale (`QuadDofHandler`, `HexDofHandler`, `TriangleDofHandler`, `TetDofHandler`) et assemblage Poisson sont livrés ([RFC-0009](../rfcs/0009-higher-order-lagrange-elements/README.md) / [ADR-0012](../adr/0012-higher-order-lagrange-elements.md)).
+
 **Champs P1 tétraédriques :** interpolation nodale, projection L² et recherche/évaluation en un point physique sont disponibles dans `tetra_field`.
+
+**État champs vectoriels (`fe_system`) :** `VectorQuadDofHandler` attribue $n$ composantes entrelacées par DoF scalaire $Q_p$ ($p \ge 1$) sur `QuadMesh` ; `LameParameters`, `assemble_elasticity_2d` et `elasticity_2d_errors` fournissent l’élasticité linéaire isotrope 2D (`examples/elasticity_2d.rs`, `tests/fe_system.rs`). Les systèmes vectoriels 3D ou simpliciaux restent à faire.
+
+**État Galerkine discontinu (`dg`) :** `DgQuadDofHandler` alloue des DoFs scalaires $Q_p$ ($p \ge 1$) discontinus par cellule sur `QuadMesh`, avec assemblage Poisson SIPG (*Symmetric Interior Penalty Galerkin*) et condition de Dirichlet faible de Nitsche via `assemble_poisson_dg_quad` et erreurs $L^2$ / $H^1$ brisée via `dg_quad_errors` (`examples/poisson_dg_2d.rs`, `tests/dg_quad.rs`). Les éléments DG 3D, simpliciaux et sur maillages non conformes restent à faire.
+
+**État ordre variable (`hp` / `hp_hex`) :** `hp::HpQuadDofHandler` en 2D sur `QuadMesh` (`assemble_poisson_hp_quad`, `hp_quad_errors`, contraintes $C^0$ d’arêtes via `AffineConstraints`, `examples/poisson_hp_2d.rs`, `tests/hp_quad.rs`, [RFC-0010](../rfcs/0010-hp-finite-elements-q/README.md) / [ADR-0013](../adr/0013-hp-finite-elements-q.md)) et `hp_hex::HpHexDofHandler` en 3D sur hexaèdres `HexMesh` (`assemble_poisson_hp_hex`, `hp_hex_errors`, contraintes $C^0$ d’arêtes et de faces avec alignement diédral via `AffineConstraints`, `examples/poisson_hp_3d.rs`, `tests/hp_hex.rs`) sont livrés. Le couplage `h + p` sur maillages non conformes et l’adaptation `hp` sur simplexes restent à faire.

@@ -15,6 +15,14 @@ use crate::grid::NonconformingTetraMesh;
 use crate::quadrature::tetra_degree_5;
 use crate::tetra::AffineTet;
 
+// Additive imports for the hexahedral Q1 estimator (RFC-0008 / ADR-0011).
+use crate::grid::{HexMasters, NonconformingHexMesh};
+use crate::hex::{
+    reference_gradients as hex_reference_gradients, TrilinearHex, HEX_EDGE_VERTICES,
+    HEX_FACE_VERTICES, REFERENCE_CORNERS as HEX_REFERENCE_CORNERS,
+};
+use crate::quadrature::hex_degree_5;
+
 /// Cellwise indicators and their root-sum-square global value.
 #[derive(Debug, Clone)]
 pub struct ResidualEstimate {
@@ -1496,6 +1504,682 @@ where
         squared[right] += charge;
         if !squared[left].is_finite() || !squared[right].is_finite() {
             return Err(error("nonfinite tetrahedral residual indicator"));
+        }
+    }
+
+    if squared.iter().any(|x| !x.is_finite() || *x < 0.0) {
+        return Err(error("nonfinite residual indicator"));
+    }
+    let sum: f64 = squared.iter().sum();
+    if !sum.is_finite() {
+        return Err(error("nonfinite global residual indicator"));
+    }
+    Ok(ResidualEstimate {
+        cell_indicators: squared.into_iter().map(f64::sqrt).collect(),
+        global_indicator: sum.sqrt(),
+    })
+}
+
+/// Canonical (sorted) four-vertex key of a hexahedral face.
+fn hex_face_key(mut face: [VertexId; 4]) -> [VertexId; 4] {
+    face.sort();
+    face
+}
+
+fn hex_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn hex_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn hex_edge_length(a: Point3, b: Point3) -> Result<f64> {
+    if !tetra_point_finite(a) || !tetra_point_finite(b) {
+        return Err(error("nonfinite hexahedral vertex"));
+    }
+    let length = (b.x - a.x).hypot(b.y - a.y).hypot(b.z - a.z);
+    if !length.is_finite() || length <= 0.0 {
+        return Err(error("invalid hexahedral edge length"));
+    }
+    Ok(length)
+}
+
+fn hex_cell_longest_edge(points: &[Point3; 8]) -> Result<f64> {
+    let mut longest: f64 = 0.0;
+    for &[i, j] in HEX_EDGE_VERTICES.iter() {
+        longest = longest.max(hex_edge_length(points[i], points[j])?);
+    }
+    if !longest.is_finite() || longest <= 0.0 {
+        return Err(error("invalid hexahedral cell diameter"));
+    }
+    Ok(longest)
+}
+
+fn hex_face_longest_edge(points: &[Point3; 4]) -> Result<f64> {
+    let mut longest: f64 = 0.0;
+    for i in 0..4 {
+        longest = longest.max(hex_edge_length(points[i], points[(i + 1) % 4])?);
+    }
+    if !longest.is_finite() || longest <= 0.0 {
+        return Err(error("invalid hexahedral face diameter"));
+    }
+    Ok(longest)
+}
+
+/// Evaluate the physical Q1 gradient `J^{-T} \hat{\nabla} u` at `reference`.
+fn hex_physical_gradient(
+    mapping: &TrilinearHex,
+    cell: &[VertexId; 8],
+    reference: Point3,
+    solution: &[f64],
+) -> Result<[f64; 3]> {
+    let j = mapping.jacobian(reference)?;
+    let c0 = [j[0][0], j[1][0], j[2][0]];
+    let c1 = [j[0][1], j[1][1], j[2][1]];
+    let c2 = [j[0][2], j[1][2], j[2][2]];
+    let cof0 = hex_cross(c1, c2);
+    let cof1 = hex_cross(c2, c0);
+    let cof2 = hex_cross(c0, c1);
+    let det = hex_dot(c0, cof0);
+    if !det.is_finite() || det <= 0.0 {
+        return Err(error("invalid hexahedral Jacobian determinant"));
+    }
+    let ref_grads = hex_reference_gradients(reference);
+    let mut rg = [0.0; 3];
+    for i in 0..8 {
+        let u = solution[cell[i].0];
+        rg[0] += u * ref_grads[i][0];
+        rg[1] += u * ref_grads[i][1];
+        rg[2] += u * ref_grads[i][2];
+    }
+    let grad = [
+        (rg[0] * cof0[0] + rg[1] * cof1[0] + rg[2] * cof2[0]) / det,
+        (rg[0] * cof0[1] + rg[1] * cof1[1] + rg[2] * cof2[1]) / det,
+        (rg[0] * cof0[2] + rg[1] * cof1[2] + rg[2] * cof2[2]) / det,
+    ];
+    if grad.iter().any(|v| !v.is_finite()) {
+        return Err(error("nonfinite hexahedral solution gradient"));
+    }
+    Ok(grad)
+}
+
+/// Reference cube corners of `local_face` on `cell`, reordered to match the
+/// cyclic ordering of `target_cyclic`.
+fn hex_face_reference_corners(
+    cell: &[VertexId; 8],
+    local_face: usize,
+    target_cyclic: [VertexId; 4],
+) -> Result<[Point3; 4]> {
+    if local_face >= 6 {
+        return Err(error("invalid hexahedral local face index"));
+    }
+    let face_local = HEX_FACE_VERTICES[local_face];
+    let cell_face = [
+        cell[face_local[0]],
+        cell[face_local[1]],
+        cell[face_local[2]],
+        cell[face_local[3]],
+    ];
+    let mut perm = [0usize; 4];
+    for (slot, &target) in target_cyclic.iter().enumerate() {
+        perm[slot] = cell_face
+            .iter()
+            .position(|&v| v == target)
+            .ok_or_else(|| error("hexahedral face incidence does not match cell topology"))?;
+    }
+    if (perm[0] + 2) % 4 != perm[2] || (perm[1] + 2) % 4 != perm[3] {
+        return Err(error("inconsistent hexahedral face cyclic ordering"));
+    }
+    Ok([
+        HEX_REFERENCE_CORNERS[face_local[perm[0]]],
+        HEX_REFERENCE_CORNERS[face_local[perm[1]]],
+        HEX_REFERENCE_CORNERS[face_local[perm[2]]],
+        HEX_REFERENCE_CORNERS[face_local[perm[3]]],
+    ])
+}
+
+/// Embed a 2D face parameter `(s, t)` in `[0,1]^2` into the 3D reference cube
+/// using the four aligned face reference corners.
+fn hex_face_embed(ref_corners: &[Point3; 4], s: f64, t: f64) -> Point3 {
+    let w0 = (1.0 - s) * (1.0 - t);
+    let w1 = s * (1.0 - t);
+    let w2 = s * t;
+    let w3 = (1.0 - s) * t;
+    Point3 {
+        x: w0 * ref_corners[0].x
+            + w1 * ref_corners[1].x
+            + w2 * ref_corners[2].x
+            + w3 * ref_corners[3].x,
+        y: w0 * ref_corners[0].y
+            + w1 * ref_corners[1].y
+            + w2 * ref_corners[2].y
+            + w3 * ref_corners[3].y,
+        z: w0 * ref_corners[0].z
+            + w1 * ref_corners[1].z
+            + w2 * ref_corners[2].z
+            + w3 * ref_corners[3].z,
+    }
+}
+
+/// Unit normal and surface area density `||dS/ds x dS/dt||` on a bilinear Q1
+/// face (possibly non-planar) at `(s, t) in [0,1]^2`.
+fn hex_face_normal_and_jacobian(points: &[Point3; 4], s: f64, t: f64) -> Result<([f64; 3], f64)> {
+    let ds = [
+        (1.0 - t) * (points[1].x - points[0].x) + t * (points[2].x - points[3].x),
+        (1.0 - t) * (points[1].y - points[0].y) + t * (points[2].y - points[3].y),
+        (1.0 - t) * (points[1].z - points[0].z) + t * (points[2].z - points[3].z),
+    ];
+    let dt = [
+        (1.0 - s) * (points[3].x - points[0].x) + s * (points[2].x - points[1].x),
+        (1.0 - s) * (points[3].y - points[0].y) + s * (points[2].y - points[1].y),
+        (1.0 - s) * (points[3].z - points[0].z) + s * (points[2].z - points[1].z),
+    ];
+    let n = hex_cross(ds, dt);
+    let area_density = n[0].hypot(n[1]).hypot(n[2]);
+    if !area_density.is_finite() || area_density <= 0.0 {
+        return Err(error("degenerate hexahedral face surface element"));
+    }
+    let unit = [
+        n[0] / area_density,
+        n[1] / area_density,
+        n[2] / area_density,
+    ];
+    if unit.iter().any(|v| !v.is_finite()) {
+        return Err(error("nonfinite hexahedral face unit normal"));
+    }
+    Ok((unit, area_density))
+}
+
+/// Integrate `[(\nabla u_a - \nabla u_b) \cdot n]^2 dA` over a Q1 face (or
+/// sub-face leaf) using `square_degree_5()`. Side `a` is sampled over the
+/// dyadic parameter box `box_a = [u0, u1, v0, v1]` of its face; side `b` is
+/// sampled over `[0,1]^2` of the leaf face.
+#[allow(clippy::too_many_arguments)]
+fn hex_face_jump_integral(
+    leaf_points: &[Point3; 4],
+    mapping_a: &TrilinearHex,
+    cell_a: &[VertexId; 8],
+    ref_corners_a: &[Point3; 4],
+    box_a: [f64; 4],
+    mapping_b: &TrilinearHex,
+    cell_b: &[VertexId; 8],
+    ref_corners_b: &[Point3; 4],
+    solution: &[f64],
+) -> Result<f64> {
+    let mut integral = 0.0;
+    for sample in square_degree_5().iter() {
+        let s = sample.point.x;
+        let t = sample.point.y;
+        let ua = box_a[0] + s * (box_a[1] - box_a[0]);
+        let va = box_a[2] + t * (box_a[3] - box_a[2]);
+        let ref_a = hex_face_embed(ref_corners_a, ua, va);
+        let ref_b = hex_face_embed(ref_corners_b, s, t);
+        let grad_a = hex_physical_gradient(mapping_a, cell_a, ref_a, solution)?;
+        let grad_b = hex_physical_gradient(mapping_b, cell_b, ref_b, solution)?;
+        let (normal, area_density) = hex_face_normal_and_jacobian(leaf_points, s, t)?;
+        let jump = (grad_a[0] - grad_b[0]) * normal[0]
+            + (grad_a[1] - grad_b[1]) * normal[1]
+            + (grad_a[2] - grad_b[2]) * normal[2];
+        if !jump.is_finite() {
+            return Err(error("nonfinite hexahedral face jump"));
+        }
+        let term = sample.weight * area_density * jump * jump;
+        if !term.is_finite() || term < 0.0 {
+            return Err(error("nonfinite hexahedral face integrand"));
+        }
+        integral += term;
+        if !integral.is_finite() || integral < 0.0 {
+            return Err(error("nonfinite hexahedral face integral"));
+        }
+    }
+    Ok(integral)
+}
+
+/// One pending split-face expansion in the iterative hexahedral leaf walk.
+struct HexSplitTask {
+    cyclic: [VertexId; 4],
+    coarse: Option<(usize, usize)>,
+    root_ref_corners: Option<[Point3; 4]>,
+    master_length: Option<f64>,
+    param_box: [f64; 4],
+}
+
+/// The four Q1 sub-faces and their dyadic parameter sub-boxes for a split face.
+fn hex_split_face_children(
+    cyclic: [VertexId; 4],
+    centre: VertexId,
+    param_box: [f64; 4],
+    edge_splits: &BTreeMap<(VertexId, VertexId), VertexId>,
+) -> Result<[([VertexId; 4], [f64; 4]); 4]> {
+    let mut mid = [VertexId(0); 4];
+    for i in 0..4 {
+        mid[i] = *edge_splits
+            .get(&edge_key(cyclic[i], cyclic[(i + 1) % 4]))
+            .ok_or_else(|| error("split hexahedral face is missing a canonical edge split"))?;
+    }
+    let [c0, c1, c2, c3] = cyclic;
+    let [m0, m1, m2, m3] = mid;
+    let [u0, u1, v0, v1] = param_box;
+    let um = 0.5 * (u0 + u1);
+    let vm = 0.5 * (v0 + v1);
+    Ok([
+        ([c0, m0, centre, m3], [u0, um, v0, vm]),
+        ([m0, c1, m1, centre], [um, u1, v0, vm]),
+        ([centre, m1, c2, m2], [um, u1, vm, v1]),
+        ([m3, centre, m2, c3], [u0, um, vm, v1]),
+    ])
+}
+
+/// Residual indicator for the active cells of a nonconforming Q1 hexahedral
+/// mesh (RFC-0008 / ADR-0011).
+///
+/// `cell_indicators[i]` belongs to `CellId(i)` in `mesh.cells` order and
+/// `global_indicator` is their root sum square. The volume term integrates
+/// `h_K^2 \int_K f^2` with `hex_degree_5()`; the normal-flux jump across
+/// interior faces and split sub-face leaves is integrated with
+/// `square_degree_5()` over the bilinear face map, using exact surface area
+/// density `||dS/ds x dS/dt||` and unit normals so non-planar warped faces are
+/// handled accurately.
+///
+/// The caller must pass the **reconstructed** solution: every `mesh.hanging`
+/// rule (both two-master edges and four-master faces) is verified to a scaled
+/// tolerance without repairing `solution`. Every inconsistent split-face
+/// incidence returns `Err`.
+pub fn poisson_dirichlet_nonconforming_hex<F>(
+    mesh: &NonconformingHexMesh,
+    solution: &[f64],
+    source: F,
+) -> Result<ResidualEstimate>
+where
+    F: Fn(Point3) -> f64,
+{
+    mesh.validate()?;
+    if solution.len() != mesh.vertices.len() || solution.iter().any(|v| !v.is_finite()) {
+        return Err(error("invalid solution vector"));
+    }
+
+    // Reconstructed-vector contract: verify every edge and four-master face
+    // hanging constraint without modifying `solution`.
+    for rule in &mesh.hanging {
+        let slave = solution[rule.vertex.0];
+        let (average, scale) = match rule.masters {
+            HexMasters::Edge([a, b]) => {
+                let va = solution[a.0];
+                let vb = solution[b.0];
+                (
+                    0.5 * (va + vb),
+                    1.0 + slave.abs().max(va.abs()).max(vb.abs()),
+                )
+            }
+            HexMasters::Face([a, b, c, d]) => {
+                let va = solution[a.0];
+                let vb = solution[b.0];
+                let vc = solution[c.0];
+                let vd = solution[d.0];
+                (
+                    0.25 * (va + vb + vc + vd),
+                    1.0 + slave
+                        .abs()
+                        .max(va.abs())
+                        .max(vb.abs())
+                        .max(vc.abs())
+                        .max(vd.abs()),
+                )
+            }
+        };
+        if !average.is_finite() {
+            return Err(error("nonfinite hanging node constraint value"));
+        }
+        if (slave - average).abs() > 1e-12 * scale {
+            return Err(error("solution does not satisfy hanging node constraints"));
+        }
+    }
+
+    // Preflight the source at mesh vertices before any accumulation.
+    for &point in &mesh.vertices {
+        if !source(point).is_finite() {
+            return Err(error("source function returned a nonfinite value"));
+        }
+    }
+
+    let vol_quad = hex_degree_5();
+    let mut squared = vec![0.0; mesh.cells.len()];
+    let mut mappings = Vec::with_capacity(mesh.cells.len());
+    for (i, cell) in mesh.cells.iter().enumerate() {
+        let points = cell.map(|v| mesh.vertices[v.0]);
+        let mapping = TrilinearHex::new(points)?;
+        let diameter = hex_cell_longest_edge(&points)?;
+
+        let mut integral = 0.0;
+        for sample in vol_quad.iter() {
+            let physical = mapping.map(sample.point)?;
+            if !tetra_point_finite(physical) {
+                return Err(error("nonfinite mapped quadrature point"));
+            }
+            let det = mapping.determinant(sample.point)?;
+            if !det.is_finite() || det <= 0.0 {
+                return Err(error("invalid hexahedral determinant"));
+            }
+            let value = source(physical);
+            if !value.is_finite() {
+                return Err(error("source function returned a nonfinite value"));
+            }
+            let term = value * value * det * sample.weight;
+            if !term.is_finite() {
+                return Err(error("nonfinite hexahedral volume sample"));
+            }
+            integral += term;
+            if !integral.is_finite() {
+                return Err(error("nonfinite hexahedral volume integral"));
+            }
+        }
+        if integral < 0.0 {
+            return Err(error("negative hexahedral volume integral"));
+        }
+        let contribution = diameter * diameter * integral;
+        if !contribution.is_finite() || contribution < 0.0 {
+            return Err(error("nonfinite hexahedral volume contribution"));
+        }
+        squared[i] = contribution;
+        mappings.push(mapping);
+    }
+
+    // Canonical face incidence over active cells: key -> Vec<(cell_idx, local_face)>.
+    let mut faces: BTreeMap<[VertexId; 4], Vec<(usize, usize)>> = BTreeMap::new();
+    for (i, cell) in mesh.cells.iter().enumerate() {
+        for local_face in 0..6 {
+            let f = HEX_FACE_VERTICES[local_face];
+            let key = hex_face_key([cell[f[0]], cell[f[1]], cell[f[2]], cell[f[3]]]);
+            let incident = faces.entry(key).or_default();
+            if incident.iter().any(|&(c, _)| c == i) {
+                return Err(error("cell repeats a hexahedral face"));
+            }
+            incident.push((i, local_face));
+            if incident.len() > 2 {
+                return Err(error("hexahedral face has more than two incident cells"));
+            }
+        }
+    }
+
+    let boundary_keys: BTreeSet<[VertexId; 4]> = mesh
+        .boundary_faces
+        .iter()
+        .copied()
+        .map(hex_face_key)
+        .collect();
+
+    // Build key -> (centre, cyclic_corners) from reciprocal face_centre_parents.
+    let mut face_info: BTreeMap<[VertexId; 4], (VertexId, [VertexId; 4])> = BTreeMap::new();
+    for (&centre, &cyclic) in &mesh.face_centre_parents {
+        let key = hex_face_key(cyclic);
+        if face_info.insert(key, (centre, cyclic)).is_some() {
+            return Err(error("two face centres share one hexahedral face key"));
+        }
+    }
+
+    // Guard: no split face may have two incident active cells.
+    for &split_key in &mesh.face_splits {
+        if faces
+            .get(&split_key)
+            .map_or(false, |incident| incident.len() > 1)
+        {
+            return Err(error("split hexahedral face has two incident active cells"));
+        }
+    }
+
+    // Identify child split faces so only outermost split roots initiate walks.
+    let mut child_splits = BTreeSet::new();
+    for &split_key in &mesh.face_splits {
+        let &(centre, cyclic) = face_info
+            .get(&split_key)
+            .ok_or_else(|| error("split hexahedral face is missing its centre"))?;
+        let subs =
+            hex_split_face_children(cyclic, centre, [0.0, 1.0, 0.0, 1.0], &mesh.edge_splits)?;
+        for (sub_cyclic, _) in subs.iter() {
+            let sub_key = hex_face_key(*sub_cyclic);
+            if mesh.face_splits.contains(&sub_key) {
+                child_splits.insert(sub_key);
+            }
+        }
+    }
+
+    // Iterative walk over all split roots.
+    let mut charged_leaves: BTreeSet<[VertexId; 4]> = BTreeSet::new();
+    let mut visited_splits: BTreeSet<[VertexId; 4]> = BTreeSet::new();
+    for &root_key in &mesh.face_splits {
+        if child_splits.contains(&root_key) {
+            continue;
+        }
+        let &(_, root_cyclic) = face_info
+            .get(&root_key)
+            .ok_or_else(|| error("split hexahedral face is missing its centre"))?;
+        let root_incident = faces.get(&root_key).map(Vec::as_slice).unwrap_or(&[]);
+        let (coarse, root_ref_corners, master_length) = match root_incident.len() {
+            0 => (None, None, None),
+            1 => {
+                let (c_idx, c_face) = root_incident[0];
+                let ref_corners =
+                    hex_face_reference_corners(&mesh.cells[c_idx], c_face, root_cyclic)?;
+                let phys = root_cyclic.map(|v| mesh.vertices[v.0]);
+                let h_master = hex_face_longest_edge(&phys)?;
+                (Some((c_idx, c_face)), Some(ref_corners), Some(h_master))
+            }
+            _ => {
+                return Err(error("split hexahedral face has two incident active cells"));
+            }
+        };
+
+        let mut stack = vec![HexSplitTask {
+            cyclic: root_cyclic,
+            coarse,
+            root_ref_corners,
+            master_length,
+            param_box: [0.0, 1.0, 0.0, 1.0],
+        }];
+
+        while let Some(task) = stack.pop() {
+            let task_key = hex_face_key(task.cyclic);
+            if !visited_splits.insert(task_key) {
+                continue;
+            }
+            let &(centre, _) = face_info
+                .get(&task_key)
+                .ok_or_else(|| error("split hexahedral face is missing its centre"))?;
+            let children =
+                hex_split_face_children(task.cyclic, centre, task.param_box, &mesh.edge_splits)?;
+
+            for &(sub_cyclic, sub_box) in children.iter() {
+                let sub_key = hex_face_key(sub_cyclic);
+                if mesh.face_splits.contains(&sub_key) {
+                    // Inherit outermost coarse owner if present; otherwise a
+                    // deeper split face may itself carry a coarse owner.
+                    let (next_coarse, next_ref, next_len, next_box) = if task.coarse.is_some() {
+                        (
+                            task.coarse,
+                            task.root_ref_corners,
+                            task.master_length,
+                            sub_box,
+                        )
+                    } else {
+                        let sub_inc = faces.get(&sub_key).map(Vec::as_slice).unwrap_or(&[]);
+                        match sub_inc.len() {
+                            0 => (None, None, None, [0.0, 1.0, 0.0, 1.0]),
+                            1 => {
+                                let (c_idx, c_face) = sub_inc[0];
+                                let ref_c = hex_face_reference_corners(
+                                    &mesh.cells[c_idx],
+                                    c_face,
+                                    sub_cyclic,
+                                )?;
+                                let phys = sub_cyclic.map(|v| mesh.vertices[v.0]);
+                                let h_m = hex_face_longest_edge(&phys)?;
+                                (
+                                    Some((c_idx, c_face)),
+                                    Some(ref_c),
+                                    Some(h_m),
+                                    [0.0, 1.0, 0.0, 1.0],
+                                )
+                            }
+                            _ => {
+                                return Err(error(
+                                    "split hexahedral face has two incident active cells",
+                                ));
+                            }
+                        }
+                    };
+                    stack.push(HexSplitTask {
+                        cyclic: sub_cyclic,
+                        coarse: next_coarse,
+                        root_ref_corners: next_ref,
+                        master_length: next_len,
+                        param_box: next_box,
+                    });
+                    continue;
+                }
+
+                if !charged_leaves.insert(sub_key) {
+                    return Err(error(
+                        "hexahedral split-face leaf is charged by more than one split root",
+                    ));
+                }
+                let leaf_incident = faces.get(&sub_key).map(Vec::as_slice).unwrap_or(&[]);
+                match (task.coarse, leaf_incident.len()) {
+                    (Some((coarse_cell, _)), 1) => {
+                        let (fine_cell, fine_face) = leaf_incident[0];
+                        if fine_cell == coarse_cell {
+                            return Err(error(
+                                "hexahedral split-face leaf is incident to its own coarse owner",
+                            ));
+                        }
+                        let root_ref = task.root_ref_corners.ok_or_else(|| {
+                            error("missing coarse reference corners on hanging hex leaf")
+                        })?;
+                        let h_master = task.master_length.ok_or_else(|| {
+                            error("missing coarse master length on hanging hex leaf")
+                        })?;
+                        let fine_ref = hex_face_reference_corners(
+                            &mesh.cells[fine_cell],
+                            fine_face,
+                            sub_cyclic,
+                        )?;
+                        let leaf_points = sub_cyclic.map(|v| mesh.vertices[v.0]);
+                        let h_leaf = hex_face_longest_edge(&leaf_points)?;
+                        let jump_int = hex_face_jump_integral(
+                            &leaf_points,
+                            &mappings[coarse_cell],
+                            &mesh.cells[coarse_cell],
+                            &root_ref,
+                            sub_box,
+                            &mappings[fine_cell],
+                            &mesh.cells[fine_cell],
+                            &fine_ref,
+                            solution,
+                        )?;
+                        let coarse_charge = 0.5 * h_master * jump_int;
+                        let fine_charge = 0.5 * h_leaf * jump_int;
+                        if !coarse_charge.is_finite() || !fine_charge.is_finite() {
+                            return Err(error("nonfinite hexahedral hanging face indicator"));
+                        }
+                        squared[coarse_cell] += coarse_charge;
+                        squared[fine_cell] += fine_charge;
+                        if !squared[coarse_cell].is_finite() || !squared[fine_cell].is_finite() {
+                            return Err(error("nonfinite hexahedral residual indicator"));
+                        }
+                    }
+                    (None, 2) => {
+                        let (left_cell, left_face) = leaf_incident[0];
+                        let (right_cell, right_face) = leaf_incident[1];
+                        let left_ref = hex_face_reference_corners(
+                            &mesh.cells[left_cell],
+                            left_face,
+                            sub_cyclic,
+                        )?;
+                        let right_ref = hex_face_reference_corners(
+                            &mesh.cells[right_cell],
+                            right_face,
+                            sub_cyclic,
+                        )?;
+                        let leaf_points = sub_cyclic.map(|v| mesh.vertices[v.0]);
+                        let h_leaf = hex_face_longest_edge(&leaf_points)?;
+                        let jump_int = hex_face_jump_integral(
+                            &leaf_points,
+                            &mappings[left_cell],
+                            &mesh.cells[left_cell],
+                            &left_ref,
+                            [0.0, 1.0, 0.0, 1.0],
+                            &mappings[right_cell],
+                            &mesh.cells[right_cell],
+                            &right_ref,
+                            solution,
+                        )?;
+                        let charge = 0.5 * h_leaf * jump_int;
+                        if !charge.is_finite() {
+                            return Err(error("nonfinite hexahedral split-leaf indicator"));
+                        }
+                        squared[left_cell] += charge;
+                        squared[right_cell] += charge;
+                        if !squared[left_cell].is_finite() || !squared[right_cell].is_finite() {
+                            return Err(error("nonfinite hexahedral residual indicator"));
+                        }
+                    }
+                    (None, 1) if boundary_keys.contains(&sub_key) => {
+                        // Exterior boundary leaf: no interior jump.
+                    }
+                    (Some(_), 2) => {
+                        return Err(error(
+                            "hexahedral split-face leaf has two active owners while its coarse owner is active",
+                        ));
+                    }
+                    _ => {
+                        return Err(error("inconsistent hexahedral split-face leaf incidence"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Ordinary unsplit two-owner interior faces.
+    for (key, incident) in &faces {
+        if mesh.face_splits.contains(key) || charged_leaves.contains(key) || incident.len() != 2 {
+            continue;
+        }
+        let (left_cell, left_face) = incident[0];
+        let (right_cell, right_face) = incident[1];
+        let f = HEX_FACE_VERTICES[left_face];
+        let cyclic = [
+            mesh.cells[left_cell][f[0]],
+            mesh.cells[left_cell][f[1]],
+            mesh.cells[left_cell][f[2]],
+            mesh.cells[left_cell][f[3]],
+        ];
+        let left_ref = hex_face_reference_corners(&mesh.cells[left_cell], left_face, cyclic)?;
+        let right_ref = hex_face_reference_corners(&mesh.cells[right_cell], right_face, cyclic)?;
+        let face_points = cyclic.map(|v| mesh.vertices[v.0]);
+        let h_face = hex_face_longest_edge(&face_points)?;
+        let jump_int = hex_face_jump_integral(
+            &face_points,
+            &mappings[left_cell],
+            &mesh.cells[left_cell],
+            &left_ref,
+            [0.0, 1.0, 0.0, 1.0],
+            &mappings[right_cell],
+            &mesh.cells[right_cell],
+            &right_ref,
+            solution,
+        )?;
+        let charge = 0.5 * h_face * jump_int;
+        if !charge.is_finite() {
+            return Err(error("nonfinite hexahedral face indicator"));
+        }
+        squared[left_cell] += charge;
+        squared[right_cell] += charge;
+        if !squared[left_cell].is_finite() || !squared[right_cell].is_finite() {
+            return Err(error("nonfinite hexahedral residual indicator"));
         }
     }
 

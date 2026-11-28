@@ -2,6 +2,10 @@
 
 use crate::base::{triangle_determinant, Point2};
 pub use crate::local_refinement::LocalRefinement;
+pub use crate::nonconforming_hex::{
+    HexHangingNode, HexMasters, NonconformingHexMesh, NonconformingHexRefinement,
+    NonconformingHexRefinementHistory,
+};
 pub use crate::nonconforming_quad::{
     NonconformingQuadMesh, NonconformingQuadRefinement, NonconformingQuadRefinementHistory,
     QuadHangingNode,
