@@ -5,6 +5,7 @@
 //! It is not yet a replacement for deal.II.
 #![forbid(unsafe_code)]
 
+pub mod algorithms;
 pub mod base;
 pub mod constraints;
 pub mod dg;
@@ -27,6 +28,7 @@ pub mod hp_hex;
 pub mod integrators;
 pub mod lac;
 mod local_refinement;
+pub mod multigrid;
 pub mod neumann;
 pub mod neumann3d;
 mod neumann_core;
@@ -41,6 +43,7 @@ pub mod quad_field;
 mod quad_refinement;
 pub mod quadrature;
 mod refinement_history;
+pub mod stokes;
 pub mod tetra;
 pub mod tetra_field;
 mod tetra_refinement;
