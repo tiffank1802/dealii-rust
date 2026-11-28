@@ -6,7 +6,7 @@ Pour l’analyse détaillée des 26 modules amont et leurs sous-chantiers, voir 
 
 Construire progressivement une bibliothèque Rust de simulation par éléments finis, inspirée des concepts et des tutoriels de [deal.II](https://www.dealii.org/), avec une API idiomatique, testable et performante. **La parité avec deal.II est un objectif de long terme, pas la définition de la première version.** Une réimplémentation complète implique notamment de nombreuses familles d’éléments, la 3D, le raffinement adaptatif, les problèmes multiphysiques, les solveurs et le calcul distribué.
 
-Le dépôt contient une crate et plusieurs parcours FEM expérimentaux. Le [README](README.md) décrit le périmètre réellement implémenté ; les étapes ci-dessous restent la feuille de route et tous leurs critères complets ne sont pas encore satisfaits. Le commit `e2e8734` a passé la CI Rust stable et 1.70 ; les modifications locales ultérieures ne sont pas couvertes par cette exécution.
+Le dépôt contient une crate unique (`65` fichiers `src/*.rs`, `56` exemples `examples/*.rs`, `70` suites d’intégration `tests/*.rs` au `2026-11-28` sur `feat/dealii-reimplementation`) sans dépendance Cargo externe, sous `#![forbid(unsafe_code)]`, MSRV 1.70 (edition 2018) et implémentations originales (ADR-0002). Le [README](README.md) et le [rapport d’avancement](docs/RAPPORT_AVANCEMENT.md) décrivent le périmètre réellement implémenté (**562 tests passés, 0 échec, 0 ignoré** sur **71 suites** via `cargo test --offline`) ; les étapes ci-dessous restent la feuille de route pour les volets encore ouverts (parallélisme, MPI, interopérabilité étendue). Le commit `e2e8734` avait précédemment passé la CI GitHub distante Rust stable et 1.70.
 
 ### Principes
 
@@ -38,17 +38,18 @@ Périmètre précis du premier parcours : maillage triangulaire structuré confo
 
 Commencer par **une seule crate bibliothèque** organisée en modules ; extraire des crates du workspace seulement lorsque leurs frontières, besoins de versionnement et dépendances sont stabilisés. La relation entre modules n’est pas une simple chaîne : par exemple l’assemblage utilise à la fois le maillage, les DoFs, les éléments, la quadrature et l’algèbre.
 
-| Module | Responsabilités initiales | Extensions ultérieures |
+| Module | Responsabilités implémentées / initiales | Extensions ultérieures |
 | --- | --- | --- |
 | `base` | Points/vecteurs géométriques, identifiants typés, erreurs et conventions numériques | Dimensions génériques et utilitaires supplémentaires |
-| `grid` | Sommets, triangles, connectivité, frontières, génération du carré unité, validation | Voisins, faces, import, 3D, hiérarchie de raffinement |
-| `quadrature` | Règles sur triangle, carré et tétraèdre de référence, degrés d’exactitude documentés | Autres cellules et règles |
-| `fe` / `quad` / `tetra` | P1 sur triangles et tétraèdres, Q1 sur quadrilatères, valeurs, gradients et mappings | Ordre supérieur, autres cellules 3D et transformations H(div)/H(curl) |
-| `dofs` | Numérotation globale P1 conforme par sommet, indices locaux → globaux | Éléments vectoriels, orientations, contraintes et renumérotation |
-| `lac` | Triplets COO, compression CSR, produit matrice-vecteur, CG avec estimation initiale, Jacobi et diagnostic | Backends externes, autres préconditionneurs et solveurs |
-| `integrators` / `elliptic` / `elliptic_quad` / `elliptic_tetra` | Intégration locale et assemblage P1 et Q1 de diffusion-réaction symétrique | Advection, systèmes vectoriels et autres intégrateurs |
-| `numerics` / `field` | Assemblage Poisson, conditions aux limites, erreurs, interpolation et projection P1 | Formulations générales et adaptation |
-| `io` / `gmsh` | Export VTK et import limité MSH 4.1/2.2 ASCII avec groupes physiques | Autres variantes Gmsh, formats et interopérabilité |
+| `grid` / `hex` / `spatial` | Sommets, triangles, quadrilatères, tétraèdres, hexaèdres, frontières, raffinement uniforme/local et indexation spatiale `Bvh2`/`Bvh3` + `ParticleHandler2d` | Import 3D, parallélisme distribué et équilibrage avancé |
+| `quadrature` | Règles sur triangle, carré, tétraèdre et hexaèdre (Gauss-Legendre, Gauss-Lobatto, Duffy) | Règles spécialisées supplémentaires |
+| `fe` / `quad` / `tetra` / `high_order` / `mapping_q*` | P1/Q1, ordre supérieur $Q_p$/$P_p$, mappings isoparamétriques courbes `MappingQ`/`MappingQ3d` (`Manifold2d`/`Manifold3d`) | Autres variétés et géométries CAO |
+| `fe_system*` / `dg*` / `raviart_thomas*` / `nedelec*` | Élasticité vectorielle 2D/3D, Galerkine discontinu `FE_DGQ`/SIPG 2D/3D, $H(\mathrm{div})$ `RT0-DG0` et $H(\mathrm{curl})$ `ND0` 2D/3D (complexe de de Rham `Q1 → ND0 → RT0 → DG0`) | Ordre supérieur $H(\mathrm{div})$/$H(\mathrm{curl})$ et simplexes |
+| `dofs` / `constraints` / `hp` / `hp_hex` | Numérotation globale, contraintes affines, espaces variables `hp` 2D/3D | Couplage `h + p` et `hp` sur simplexes |
+| `lac` / `block_lac` / `direct_solver` / `multigrid*` / `eigensolver` / `matrix_free*` | COO/CSR, `BlockCsrMatrix`, CG/BiCGStab/GMRES/Schur, RCM + `SkylineCholesky` + `lu_solve`, multigrille géométrique 2D/3D, Lanczos/Wilkinson, opérateurs *matrix-free* 2D/3D | Parallélisme multi-thread, MPI et backends externes optionnels |
+| `integrators` / `elliptic*` / `stokes*` / `algorithms` / `time_stepping` / `optimization` | Diffusion-réaction 2D/3D, Stokes Taylor–Hood `Q2-Q1` 2D/3D, Newton–Raphson + $\theta$-schémas, RK4/SDIRK2/BDF2/Newmark-beta, AD `Dual` + BFGS | Navier-Stokes complet et formulations multiphysiques |
+| `numerics` / `field*` / `solution_transfer` / `estimator` | Assemblage, conditions aux limites, projection L², `SolutionTransfer` 2D/3D accéléré par BVH, estimateurs résiduels | Pilotage automatique `h` vs `p` |
+| `io` (`vtk` / `vtu` / `gmsh`) | Export VTK Legacy (`.vtk`), export VTK XML `.vtu` `UnstructuredGrid` (4 familles + quadratiques) et import limité Gmsh MSH 4.1/2.2 ASCII | Gmsh 3D, binaire et autres formats |
 
 Les contrats initiaux doivent distinguer coordonnées de référence et coordonnées physiques, et expliciter l’ordre local des sommets, l’orientation et le type de cellule. Les identifiants `CellId`, `VertexId` et `DofId` encapsulent des indices ; leur validité et leur durée de vie après modification du maillage doivent être documentées. Utiliser des itérateurs empruntés sûrs plutôt que des pointeurs internes exposés.
 
@@ -104,7 +105,7 @@ Chaque jalon doit inclure code, documentation, tests et exemple pertinent ; il n
 
 ### J5 — Robustesse et interopérabilité
 
-**En cours :** les exemples `poisson_mixed` et `poisson_neumann` sont implémentés. Le second contrôle la compatibilité discrète par composante et impose une moyenne intégrale nulle ; l’interopérabilité reste à faire. La CI stable et MSRV 1.70 a réussi sur le commit `e2e8734`, mais ne couvre pas les changements locaux postérieurs.
+**Partiellement livré :** les exemples `poisson_mixed` et `poisson_neumann` sont implémentés, l’export moderne VTK XML `.vtu` (`vtu::UnstructuredGrid` pour les 4 familles et cellules quadratiques) est livré, et trois comparaisons indépendantes contre deal.II `9.9.0-pre` ont été exécutées (`dealii_q1`, `dealii_hex_q2`, `dealii_elasticity_2d`). L’extension de l’import Gmsh (3D, binaire) reste à faire.
 
 - Ajouter Dirichlet non homogène à l’exemple et, séparément, des conditions de Neumann ; documenter les conditions de compatibilité et le noyau du cas Neumann pur.
 - Import Gmsh 4.1 et 2.2 ASCII limité implémenté sans dépendance ; étudier les autres variantes et crates existantes (dont `mshio`) avant extension. Tester les allers-retours là où ils sont possibles.
@@ -113,28 +114,27 @@ Chaque jalon doit inclure code, documentation, tests et exemple pertinent ; il n
 
 ### J6 — Maillages et éléments supplémentaires
 
-**En cours :** les parcours Poisson-Dirichlet Q1 2D et P1 tétraédrique 3D expérimentaux sont implémentés avec exemples, tests géométriques et de convergence. Les conditions mixtes et Neumann pur à moyenne intégrale nulle sont traités sur quadrilatères et tétraèdres ; l’assemblage diffusion-réaction anisotrope couvre également Q1 et P1 tétraédrique, avec un solveur Neumann pur pour la diffusion sans réaction sur les trois types de cellules. Interpolation nodale, projection L² et évaluation ponctuelle physique Q1 sont disponibles ; l’interpolation, la projection L² et l’évaluation ponctuelle P1 tétraédriques sont également disponibles. La CI stable et MSRV a réussi sur le commit `e2e8734` ; les contraintes affines et le raffinement non conforme ajoutés ensuite localement ne sont pas encore couverts. Les extensions (import et autres formulations) restent à faire.
+**Livré pour le périmètre cœur 2D/3D (extensions Gmsh 3D/Navier-Stokes restantes) :** Q1 quadrilatère 2D, P1 tétraédrique 3D et Q1 hexaédrique 3D (`hex`, `elliptic_hex`), géométries courbes isoparamétriques `MappingQ`/`MappingQ3d` (`mapping_q`, `mapping_q_3d` avec `Manifold2d`/`Manifold3d`), élasticité vectorielle 2D/3D $Q_p$ (`fe_system`, `fe_system_3d`), Galerkine discontinu `FE_DGQ` + SIPG 2D/3D (`dg`, `dg_hex`), Stokes Taylor–Hood `Q2-Q1` 2D/3D (`stokes`, `stokes_3d`), Darcy/Poisson mixte $H(\mathrm{div})$ `RT0-DG0` 2D/3D (`raviart_thomas`, `raviart_thomas_3d`), Maxwell $H(\mathrm{curl})$ `ND0` 2D/3D (`nedelec`, `nedelec_3d`) complétant le complexe de de Rham `Q1 → ND0 → RT0 → DG0`, solveurs non linéaires/temporels (`algorithms`, `time_stepping` : RK4, SDIRK2, BDF2, Newmark-beta), AD `Dual` + BFGS (`optimization`) et index spatial `Bvh2`/`Bvh3` + `ParticleHandler2d` (`spatial`).
 
-- Ajouter Q1 sur quadrilatères, puis tétraèdres P1 en 3D ; traiter explicitement l’ordre local, les orientations, les faces et les mappings non affines lorsque nécessaires.
+- Ajouter Q1 sur quadrilatères, puis tétraèdres P1 et hexaèdres Q1 en 3D ; traiter explicitement l’ordre local, les orientations, les faces et les mappings non affines/courbes lorsque nécessaires.
 - Généraliser les interfaces seulement après identification des points communs et des différences ; conserver les tests de Poisson 2D.
 - **Terminé si** chaque type de cellule possède ses tests géométriques, de quadrature et de convergence, et un exemple de bout en bout.
 
 ### J7 — Adaptativité et éléments d’ordre supérieur
 
-**Amorce expérimentale :** raffinement global conforme en quatre triangles, quatre quadrilatères ou huit tétraèdres, relations parent/enfants à un niveau, transfert P1/Q1 et indicateur résiduel pour Poisson homogène triangulaire. Un raffinement local red-green conforme, le marquage de Dörfler, une pile persistante de niveaux et le retour d’un niveau complet sont disponibles pour les triangles P1. La réduction algébrique est ajoutée localement ; le type non conforme spécialisé à un niveau avec détection des nœuds pendants depuis le parent reste inchangé pour les parcours existants, et un chemin multiniveau P1 triangulaire (`NonconformingMesh`, `NonconformingRefinement` avec `refine` et `coarsen` sélectif, `NonconformingRefinementHistory`) est désormais disponible avec un exemple adaptatif. Des voies additives d’adaptation locale non conforme sont également disponibles pour les quadrilatères Q1 ([RFC-0003](docs/rfcs/0003-q1-nonconforming-topology/README.md) / [ADR-0006](docs/adr/0006-q1-nonconforming-topology.md)), les tétraèdres P1 3D ([RFC-0005](docs/rfcs/0005-tetra-nonconforming-topology/README.md) / [ADR-0008](docs/adr/0008-tetra-nonconforming-topology.md)) et les hexaèdres Q1 3D ([RFC-0007](docs/rfcs/0007-hex-q1-nonconforming-topology/README.md) / [ADR-0010](docs/adr/0010-hex-q1-nonconforming-topology.md)).
+**Livré pour l’adaptation `h` multi-familles, l’ordre supérieur et `hp` sur `QuadMesh`/`HexMesh` :** raffinement global conforme pour les quatre familles, marquage de Dörfler, red-green P1 triangulaire et pile de niveaux, chemin multiniveau P1 triangulaire avec déraffinement sélectif, voies additives non conformes pour quadrilatères Q1 ([RFC-0003](docs/rfcs/0003-q1-nonconforming-topology/README.md) / [ADR-0006](docs/adr/0006-q1-nonconforming-topology.md) et [RFC-0004](docs/rfcs/0004-nonconforming-error-estimator-q1/README.md) / [ADR-0007](docs/adr/0007-nonconforming-error-estimator-q1.md)), tétraèdres P1 3D ([RFC-0005](docs/rfcs/0005-tetra-nonconforming-topology/README.md) / [ADR-0008](docs/adr/0008-tetra-nonconforming-topology.md) et [RFC-0006](docs/rfcs/0006-tetra-nonconforming-error-estimator/README.md) / [ADR-0009](docs/adr/0009-tetra-nonconforming-error-estimator.md)) et hexaèdres Q1 3D ([RFC-0007](docs/rfcs/0007-hex-q1-nonconforming-topology/README.md) / [ADR-0010](docs/adr/0010-hex-q1-nonconforming-topology.md) et [RFC-0008](docs/rfcs/0008-hex-q1-nonconforming-error-estimator/README.md) / [ADR-0011](docs/adr/0011-hex-q1-nonconforming-error-estimator.md)). Les éléments d’ordre supérieur (`high_order`), `hp`/`hp_hex` et le transfert de solution `solution_transfer::SolutionTransfer` 2D/3D accéléré par BVH sont également livrés.
 
 - **Hexaèdres Q1 3D (RFC-0007 / ADR-0010 et RFC-0008 / ADR-0011) :** la fondation conforme (plan 007), la topologie non conforme avec contraintes pendantes à deux/quatre maîtres, centre de cellule libre et résolution Poisson contrainte (plan 008), ainsi que l’estimateur résiduel hexaédrique Q1 `estimator::poisson_dirichlet_nonconforming_hex` et sa boucle adaptative ([RFC-0008](docs/rfcs/0008-hex-q1-nonconforming-error-estimator/README.md) / [ADR-0011](docs/adr/0011-hex-q1-nonconforming-error-estimator.md)) sont désormais livrés.
-- Étendre la hiérarchie, le marquage et le transfert ; la topologie non conforme et la génération des contraintes sont désormais livrées sur plusieurs niveaux pour les triangles P1, et restent à généraliser aux autres types de cellules avec un estimateur d’erreur associé.
-- Ajouter estimation d’erreur, raffinement local puis éléments d’ordre supérieur ; traiter ensuite l’adaptation `hp`, les orientations et les contraintes entre ordres différents.
+- Étendre l’adaptation `hp` aux simplexes (2D/3D), le pilotage automatique `h` vs `p` et le couplage `h + p` sur maillages non conformes.
 - **Terminé si** des tests de convergence et de continuité sur maillages non conformes passent, et si un exemple adaptatif est reproductible. `hp` exige des critères supplémentaires propres à chaque famille d’éléments.
 
 ### J8 — Performance et distribution
 
-**Amorce expérimentale :** un banc séquentiel mesure les étapes Poisson ; ses hypothèses et résultats sont documentés dans [BENCHMARK_POISSON](docs/BENCHMARK_POISSON.md). Il ne démontre aucun gain : il fournit seulement le stockage logique CSR, et ne mesure pas la mémoire réelle ou maximale du processus.
+**Avancée majeure séquentielle (parallélisme et distribution à faire) :** un banc séquentiel mesure les étapes Poisson ([BENCHMARK_POISSON](docs/BENCHMARK_POISSON.md)) ; la suite séquentielle inclut désormais `multigrid` (2D), `multigrid_3d` (3D sur `HexMesh`), `matrix_free` et `matrix_free_hex` (évaluation 2D/3D $Q_p$ par factorisation de somme avec gains ~9x–15x vs CSR dans `examples/benchmark_matrix_free.rs`), `block_lac` (`BlockCsrMatrix`, GMRES préconditionné à droite, préconditionneur de Schur), `direct_solver` (RCM, `SkylineCholesky`, `lu_solve`) et `eigensolver` (Wilkinson, Lanczos réorthogonalisé, solveur généralisé et shift-invert).
 
-- Mesurer d’abord les coûts : construction du maillage, assemblage, mémoire et résolution, sur des cas et machines décrits.
+- Mesurer également la mémoire réelle/maximale des processus sur des cas décrits.
 - Prototyper l’assemblage parallèle par contributions locales puis réduction maîtrisée ; tester absence de courses et accord numérique avec la version séquentielle. La réduction flottante n’est pas nécessairement bit à bit reproductible : documenter la politique choisie.
-- Évaluer préconditionneurs, solveurs externes et MPI (partitionnement, données fantômes, communication et I/O distribuées), sans rendre ces dépendances obligatoires pour le parcours de base.
+- Évaluer solveurs externes et MPI (partitionnement, données fantômes, communication et I/O distribuées), sans rendre ces dépendances obligatoires pour le parcours de base.
 - **Terminé si** des benchmarks reproductibles démontrent les gains, et que les tests de correction séquentiels/parallèles et les limites des backends sont documentés.
 
 ## 5. Dépendances : décisions à prendre
@@ -168,9 +168,9 @@ Ne pas ajouter toutes ces dépendances à J0 : réaliser un prototype ciblé, no
 
 ## 8. Prochaines tâches concrètes
 
-1. Exécuter le protocole de comparaison Q1 préparé avec une installation deal.II, puis élargir à des maillages et formulations plus variés.
-2. Étendre progressivement l’interopérabilité au-delà du sous-ensemble Gmsh actuel et tester les formats avec des outils externes.
-3. Compléter l’adaptativité sur les autres types de cellules avant toute adaptation `hp`. Pour les hexaèdres Q1 3D, les plans 007 (fondation conforme), 008 (topologie non conforme et résolution contrainte, [RFC-0007](docs/rfcs/0007-hex-q1-nonconforming-topology/README.md) / [ADR-0010](docs/adr/0010-hex-q1-nonconforming-topology.md)) et 009 (estimateur résiduel hexaédrique Q1, [RFC-0008](docs/rfcs/0008-hex-q1-nonconforming-error-estimator/README.md) / [ADR-0011](docs/adr/0011-hex-q1-nonconforming-error-estimator.md)) sont désormais livrés.
-4. Mesurer les performances et étudier les besoins de solveurs, préconditionneurs et parallélisme avant d’intégrer des backends optionnels.
+1. Étendre les comparaisons deal.II au-delà des 3 protocoles déjà validés (`dealii_q1`, `dealii_hex_q2`, `dealii_elasticity_2d`) vers les nouveaux modules (Stokes, `H(div)`/`H(curl)`, multigrille, *matrix-free*).
+2. Étendre progressivement l’interopérabilité au-delà du sous-ensemble Gmsh actuel (3D, binaire) et poursuivre la validation `.vtu` avec des outils externes.
+3. Compléter l’adaptation `hp` sur simplexes 2D/3D, le pilotage automatique `h` vs `p` et le couplage `h + p` sur maillages non conformes, maintenant que `high_order`, `hp`, `hp_hex`, `solution_transfer` et les voies non conformes P1/Q1/Tet/Hex ([RFC-0007](docs/rfcs/0007-hex-q1-nonconforming-topology/README.md) / [ADR-0010](docs/adr/0010-hex-q1-nonconforming-topology.md) et [RFC-0008](docs/rfcs/0008-hex-q1-nonconforming-error-estimator/README.md) / [ADR-0011](docs/adr/0011-hex-q1-nonconforming-error-estimator.md)) sont livrés.
+4. Mesurer l’empreinte mémoire réelle/maximale et évaluer parallélisme multi-thread, MPI et backends optionnels au-delà des solveurs et préconditionneurs séquentiels déjà livrés (`multigrid`, `multigrid_3d`, `matrix_free`, `matrix_free_hex`, `block_lac`, `direct_solver`, `eigensolver`).
 
 Voir le [rapport d’avancement](docs/RAPPORT_AVANCEMENT.md) pour le bilan et les validations de l’état courant.
