@@ -66,6 +66,7 @@ pub mod tetra;
 pub mod tetra_field;
 mod tetra_refinement;
 pub mod time_stepping;
+pub mod v2;
 pub mod vtk;
 pub mod vtu;
 
