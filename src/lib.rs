@@ -10,6 +10,7 @@ pub mod base;
 pub mod block_lac;
 pub mod constraints;
 pub mod dg;
+pub mod direct_solver;
 pub mod dofs;
 pub mod elliptic;
 pub mod elliptic_hex;
@@ -18,6 +19,7 @@ pub mod elliptic_tetra;
 pub mod estimator;
 pub mod fe;
 pub mod fe_system;
+pub mod fe_system_3d;
 pub mod field;
 pub mod gmsh;
 pub mod grid;
@@ -56,6 +58,7 @@ pub mod tetra;
 pub mod tetra_field;
 mod tetra_refinement;
 pub mod vtk;
+pub mod vtu;
 
 /// An invalid input or numerical failure.
 #[derive(Debug, Clone, PartialEq)]
