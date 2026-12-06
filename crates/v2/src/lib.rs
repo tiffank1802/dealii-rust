@@ -8,6 +8,7 @@
 
 pub mod assemble;
 pub mod base;
+pub mod distributed;
 pub mod dofs;
 #[path = "error.rs"]
 mod error_mod;
@@ -18,6 +19,8 @@ pub mod hp;
 pub mod integrators;
 pub mod lac;
 pub mod mapping;
+pub mod matrix_free;
+pub mod multigrid;
 pub mod parallel;
 pub mod physics;
 
