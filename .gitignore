@@ -1,4 +1,4 @@
-/.cache/
+/.cache
 /target/
 /archive/**/target/
 /poisson_2d.vtk
