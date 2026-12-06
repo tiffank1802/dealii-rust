@@ -1,10 +1,4 @@
-[package]
-name = "dealii-rust"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.85"
-description = "A finite-element library inspired by deal.II"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/tiffank1802/dealii-rust"
-
-[dependencies]
+[workspace]
+members = ["crates/v2", "crates/v2-conformance"]
+exclude = ["archive"]
+resolver = "3"

@@ -1,5 +1,6 @@
 /.cache/
 /target/
+/archive/**/target/
 /poisson_2d.vtk
 /poisson_mixed.vtk
 /poisson_neumann.vtk

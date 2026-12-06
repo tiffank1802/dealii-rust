@@ -1,0 +1,9 @@
+[package]
+name = "dealii-rust-v2-conformance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+dealii-rust-v2 = { path = "../v2" }

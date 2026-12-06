@@ -1,0 +1,20 @@
+[package]
+name = "dealii-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A finite-element library inspired by deal.II (archived v1)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tiffank1802/dealii-rust"
+
+# Standalone workspace so the archived crate can still be built on demand
+# without being part of the active v2 workspace.
+[workspace]
+resolver = "3"
+
+[features]
+default = []
+parallel = []
+
+[dependencies]
+dealii-rust-v2 = { path = "../../crates/v2" }
