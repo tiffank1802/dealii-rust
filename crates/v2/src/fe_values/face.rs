@@ -13,7 +13,7 @@
 //! zero external dependencies and `#![forbid(unsafe_code)]`.
 
 use crate::base::{Point, Scalar, Tensor1, gauss_legendre_1d};
-use crate::fe::{FiniteElement, MappingKind};
+use crate::fe::{FiniteElement, MappingKind, ReferenceCell};
 use crate::fe_values::extractors::{
     ValuesAccess, checked_entry_index, mapping_metadata, push_forward_dofs, validate_flags,
 };
@@ -204,6 +204,11 @@ impl<'a, const DIM: usize, const SPACEDIM: usize, T: Scalar> FEFaceValues<'a, DI
         let n_components = fe.n_components();
         if n_components == 0 {
             return Err(error("finite element has zero components"));
+        }
+        if mapping.reference_cell() != ReferenceCell::Hypercube
+            || fe.reference_cell() != ReferenceCell::Hypercube
+        {
+            return Err(error("FEFaceValues requires the hypercube reference cell"));
         }
         let metadata = mapping_metadata::<DIM, SPACEDIM, T>(fe)?;
         if flags.contains(UpdateFlags::NORMALS) && SPACEDIM != DIM {

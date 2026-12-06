@@ -413,6 +413,11 @@ impl<'a, const DIM: usize, const SPACEDIM: usize, T: Scalar> FEValues<'a, DIM, S
         if n_components == 0 {
             return Err(error("finite element has zero components"));
         }
+        if mapping.reference_cell() != fe.reference_cell() {
+            return Err(error(
+                "mapping and finite element disagree on the reference cell",
+            ));
+        }
         let metadata = mapping_metadata::<DIM, SPACEDIM, T>(fe)?;
 
         let total_entries = n_q_points

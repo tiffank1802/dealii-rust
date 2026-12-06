@@ -4,8 +4,9 @@
 //! by `const DIM: usize`, with an optional `const SPACEDIM: usize` for cells whose
 //! vertices live in a larger ambient space (`SPACEDIM = DIM` by default), and an
 //! optional scalar `T` (`f64` by default). Alongside them are the built-in 1D
-//! [`LineMesh`] and the owning [`FlatTriangulation`] with its typed
-//! [`CellId`], [`FaceId`], and [`VertexId`] handles.
+//! [`LineMesh`], the hypercube [`FlatTriangulation`], and the simplex
+//! [`SimplexTriangulation`] with their typed [`CellId`], [`FaceId`], and
+//! [`VertexId`] handles.
 //!
 //! # Canonical local ordering
 //!
@@ -42,11 +43,13 @@ mod flat;
 mod ids;
 mod line;
 mod ordering;
+mod simplex;
 
 pub use flat::*;
 pub use ids::*;
 pub use line::*;
 pub use ordering::*;
+pub use simplex::*;
 
 /// Geometry and topology of a single active mesh cell in `DIM`-dimensional
 /// reference space with vertices in `SPACEDIM`-dimensional physical space.

@@ -4,15 +4,25 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use crate::base::{Point, Scalar, Tensor2, TensorRect};
+use crate::fe::ReferenceCell;
 use crate::grid::{CellGeometry, local_vertex_upper};
 use crate::{Result, error};
 
-/// Mapping between the unit reference hypercube `[0, 1]^DIM` and a physical cell
-/// whose vertices live in `SPACEDIM` dimensions (`SPACEDIM = DIM` by default).
+/// Mapping between a reference cell (the unit reference hypercube
+/// `[0, 1]^DIM` or the reference simplex) and a physical cell whose vertices
+/// live in `SPACEDIM` dimensions (`SPACEDIM = DIM` by default).
 pub trait Mapping<const DIM: usize, const SPACEDIM: usize = DIM, T = f64>:
     crate::parallel::ThreadSafe
 {
-    /// Map reference point `xi` in `[0, 1]^DIM` to ambient coordinates `x(xi)`.
+    /// Shape of the reference cell this mapping is defined on.
+    ///
+    /// Defaults to [`ReferenceCell::Hypercube`]; the simplex mapping
+    /// [`MappingSimplex`](crate::mapping::MappingSimplex) overrides it.
+    fn reference_cell(&self) -> ReferenceCell {
+        ReferenceCell::Hypercube
+    }
+
+    /// Map reference point `xi` of the reference cell to ambient coordinates `x(xi)`.
     fn transform_unit_to_real(
         &self,
         cell: &CellGeometry<DIM, SPACEDIM, T>,

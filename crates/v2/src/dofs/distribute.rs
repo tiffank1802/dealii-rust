@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 use crate::base::{Point, Scalar};
-use crate::fe::{DofEntity, FiniteElement, MappingKind};
-use crate::grid::{Triangulation, local_face_axis_side, local_vertex_from_upper};
+use crate::fe::{DofEntity, FiniteElement, MappingKind, ReferenceCell};
+use crate::grid::{
+    Triangulation, local_face_axis_side, local_vertex_from_upper, simplex_face_vertices,
+};
 use crate::lac::CooBuilder;
 use crate::mapping::Mapping;
 use crate::parallel::par_map_indexed;
@@ -117,17 +119,24 @@ fn quantize_point<const DIM: usize, T: Scalar>(p: Point<DIM, T>) -> Result<[i64;
     Ok(key)
 }
 
-/// Return `true` if reference point `xi` lies in `[0, 1]^DIM` (within [`FACE_TOL`])
-/// and sits on codimension-1 face `local_face` matching [`Triangulation::cell_faces`].
+/// Return `true` if reference point `xi` lies in the reference cell (within
+/// [`FACE_TOL`]) and sits on codimension-1 face `local_face` matching
+/// [`Triangulation::cell_faces`].
 ///
-/// The face number is interpreted through
+/// On a hypercube the face number is interpreted through
 /// [`local_face_axis_side`](crate::grid::local_face_axis_side), the canonical
 /// order of [`crate::grid`], so this module never re-encodes a separate 2D
 /// convention: `axis = local_face / 2`, `target = local_face % 2` for every
 /// dimension (in 2D the canonical order is `x = 0`, `x = 1`, `y = 0`, `y = 1`).
+///
+/// On a simplex the faces are the `DIM`-vertex subsets in lexicographic order
+/// (see [`simplex_face_vertices`]): `xi` is on face `k` when it lies inside the
+/// reference simplex and the barycentric coordinate of the omitted vertex
+/// vanishes.
 fn point_on_reference_face<const DIM: usize, T: Scalar>(
     xi: Point<DIM, T>,
     local_face: usize,
+    reference_cell: ReferenceCell,
 ) -> bool {
     let mut coords = [0.0_f64; DIM];
     for (slot, &coord) in coords.iter_mut().zip(xi.0.iter()) {
@@ -139,11 +148,35 @@ fn point_on_reference_face<const DIM: usize, T: Scalar>(
     {
         return false;
     }
-    if local_face >= 2 * DIM {
-        return false;
+    match reference_cell {
+        ReferenceCell::Hypercube => {
+            if local_face >= 2 * DIM {
+                return false;
+            }
+            let (axis, side) = local_face_axis_side::<DIM>(local_face);
+            (coords[axis] - side as f64).abs() <= FACE_TOL
+        }
+        ReferenceCell::Simplex => {
+            let face = simplex_face_vertices(DIM, local_face);
+            if face.len() != DIM {
+                return false;
+            }
+            let sum: f64 = coords.iter().sum();
+            let barycentric = |vertex: usize| {
+                if vertex == 0 {
+                    1.0 - sum
+                } else {
+                    coords[vertex - 1]
+                }
+            };
+            if (0..=DIM).any(|vertex| barycentric(vertex) < -FACE_TOL) {
+                return false;
+            }
+            (0..=DIM)
+                .filter(|vertex| !face.contains(vertex))
+                .all(|vertex| barycentric(vertex).abs() <= FACE_TOL)
+        }
     }
-    let (axis, side) = local_face_axis_side::<DIM>(local_face);
-    (coords[axis] - side as f64).abs() <= FACE_TOL
 }
 
 /// Signed permutation of within-entity DoF indices induced by the orientation
@@ -498,13 +531,16 @@ impl EntityOrientation {
 ///
 /// `edges` must be [`Triangulation::cell_edges`] and `cell_vertices`
 /// [`Triangulation::cell_geometry`] for the same cell, both in the canonical
-/// local order documented in [`crate::grid`]. Faces are numbered in canonical
-/// local face order, matching the finite elements' [`DofEntity::Face`]
-/// numbering.
+/// local order documented in [`crate::grid`]. Hypercube faces are numbered in
+/// canonical local face order (`2 * axis + side`); simplex faces are the
+/// lexicographic vertex subsets of [`simplex_face_vertices`]. The orientation
+/// model is tensor-product based, so simplex faces of dimension two and higher
+/// (only possible for `DIM >= 3`) are rejected.
 fn entity_orientation<const DIM: usize>(
     entity: DofEntity,
     edges: &[[usize; 2]],
     cell_vertices: &[usize],
+    reference_cell: ReferenceCell,
 ) -> Result<Option<EntityOrientation>> {
     match entity {
         DofEntity::Edge(edge, index) => {
@@ -522,32 +558,29 @@ fn entity_orientation<const DIM: usize>(
             }))
         }
         DofEntity::Face(face, index) => {
-            if face >= 2 * DIM {
-                return Err(error("DoF face index out of bounds"));
-            }
-            let (axis, side) = local_face_axis_side::<DIM>(face);
-            // Local tensor order of the face: position bit `k` selects the
-            // upper end of the `k`-th tangential axis in ascending axis order,
-            // and the normal axis is pinned to `side`.
-            let n_face_vertices = 1usize << (DIM - 1);
-            let mut vertices = Vec::with_capacity(n_face_vertices);
-            for position in 0..n_face_vertices {
-                let mut upper = [false; DIM];
-                upper[axis] = side == 1;
-                let mut bit = 0;
-                for (d, flag) in upper.iter_mut().enumerate() {
-                    if d == axis {
-                        continue;
+            let mut vertices = match reference_cell {
+                ReferenceCell::Hypercube => hypercube_face_vertex_ids::<DIM>(face, cell_vertices)?,
+                ReferenceCell::Simplex => {
+                    let local = simplex_face_vertices(DIM, face);
+                    if local.is_empty() {
+                        return Err(error("DoF face index out of bounds"));
                     }
-                    *flag = (position >> bit) & 1 == 1;
-                    bit += 1;
+                    if DIM > 2 {
+                        return Err(error(
+                            "simplex face DoFs are not supported by the orientation model",
+                        ));
+                    }
+                    local
+                        .into_iter()
+                        .map(|vertex| {
+                            cell_vertices
+                                .get(vertex)
+                                .copied()
+                                .ok_or_else(|| error("cell vertex index out of bounds"))
+                        })
+                        .collect::<Result<Vec<_>>>()?
                 }
-                let local = local_vertex_from_upper::<DIM>(upper);
-                let global = cell_vertices
-                    .get(local)
-                    .ok_or_else(|| error("cell vertex index out of bounds"))?;
-                vertices.push(*global);
-            }
+            };
             let transition = AxisTransition::from_vertices(&vertices)?;
             vertices.sort_unstable();
             Ok(Some(EntityOrientation {
@@ -559,6 +592,40 @@ fn entity_orientation<const DIM: usize>(
         }
         DofEntity::Vertex(_) | DofEntity::Cell(_) => Ok(None),
     }
+}
+
+/// Global vertex ids of hypercube face `face` in local tensor order.
+fn hypercube_face_vertex_ids<const DIM: usize>(
+    face: usize,
+    cell_vertices: &[usize],
+) -> Result<Vec<usize>> {
+    if face >= 2 * DIM {
+        return Err(error("DoF face index out of bounds"));
+    }
+    let (axis, side) = local_face_axis_side::<DIM>(face);
+    // Local tensor order of the face: position bit `k` selects the upper end of
+    // the `k`-th tangential axis in ascending axis order, and the normal axis
+    // is pinned to `side`.
+    let n_face_vertices = 1usize << (DIM - 1);
+    let mut vertices = Vec::with_capacity(n_face_vertices);
+    for position in 0..n_face_vertices {
+        let mut upper = [false; DIM];
+        upper[axis] = side == 1;
+        let mut bit = 0;
+        for (d, flag) in upper.iter_mut().enumerate() {
+            if d == axis {
+                continue;
+            }
+            *flag = (position >> bit) & 1 == 1;
+            bit += 1;
+        }
+        let local = local_vertex_from_upper::<DIM>(upper);
+        let global = cell_vertices
+            .get(local)
+            .ok_or_else(|| error("cell vertex index out of bounds"))?;
+        vertices.push(*global);
+    }
+    Ok(vertices)
 }
 
 impl<const DIM: usize, const SPACEDIM: usize, T: Scalar> DoFHandler<DIM, SPACEDIM, T> {
@@ -630,6 +697,12 @@ impl<const DIM: usize, const SPACEDIM: usize, T: Scalar> DoFHandler<DIM, SPACEDI
         if n_cells == 0 {
             return Err(error("triangulation has no active cells"));
         }
+        if fe.reference_cell() != mapping.reference_cell() {
+            return Err(error(
+                "mapping and finite element disagree on the reference cell",
+            ));
+        }
+        let reference_cell = fe.reference_cell();
         let dofs_per_cell = fe.n_dofs_per_cell();
         if dofs_per_cell == 0 {
             return Err(error("finite element has no degrees of freedom"));
@@ -679,6 +752,7 @@ impl<const DIM: usize, const SPACEDIM: usize, T: Scalar> DoFHandler<DIM, SPACEDI
                         fe.dof_entity(local_i),
                         &edges,
                         &cell_geom.vertex_ids,
+                        reference_cell,
                     )?;
                     // Piola-mapped H(curl) edge DoFs and H(div) edge/face DoFs
                     // are identified by their topological entity. Other Piola
@@ -740,7 +814,8 @@ impl<const DIM: usize, const SPACEDIM: usize, T: Scalar> DoFHandler<DIM, SPACEDI
                     };
                     let on_boundary = continuous
                         && faces.iter().any(|face| {
-                            face.is_boundary && point_on_reference_face(xi, face.local_face)
+                            face.is_boundary
+                                && point_on_reference_face(xi, face.local_face, reference_cell)
                         });
                     Ok(PreparedSupport {
                         point,
@@ -1155,20 +1230,129 @@ mod tests {
     #[test]
     fn reference_face_numbering_follows_the_canonical_grid_order() {
         // DIM = 2 canonical order: x=0, x=1, y=0, y=1 (`2 * axis + side`).
-        assert!(point_on_reference_face(Point([0.0, 0.4]), 0));
-        assert!(point_on_reference_face(Point([1.0, 0.6]), 1));
-        assert!(point_on_reference_face(Point([0.4, 0.0]), 2));
-        assert!(point_on_reference_face(Point([0.7, 1.0]), 3));
+        assert!(point_on_reference_face(
+            Point([0.0, 0.4]),
+            0,
+            ReferenceCell::Hypercube
+        ));
+        assert!(point_on_reference_face(
+            Point([1.0, 0.6]),
+            1,
+            ReferenceCell::Hypercube
+        ));
+        assert!(point_on_reference_face(
+            Point([0.4, 0.0]),
+            2,
+            ReferenceCell::Hypercube
+        ));
+        assert!(point_on_reference_face(
+            Point([0.7, 1.0]),
+            3,
+            ReferenceCell::Hypercube
+        ));
         // The old 2D order (`y=0`, `x=1`, `y=1`, `x=0`) is gone.
-        assert!(!point_on_reference_face(Point([0.4, 0.0]), 0));
-        assert!(!point_on_reference_face(Point([0.0, 0.5]), 1));
+        assert!(!point_on_reference_face(
+            Point([0.4, 0.0]),
+            0,
+            ReferenceCell::Hypercube
+        ));
+        assert!(!point_on_reference_face(
+            Point([0.0, 0.5]),
+            1,
+            ReferenceCell::Hypercube
+        ));
 
         // DIM = 3 and higher pair faces by axis, `axis = face / 2`.
-        assert!(point_on_reference_face(Point([0.5, 0.5, 0.0]), 4));
-        assert!(point_on_reference_face(Point([0.5, 0.5, 1.0]), 5));
-        assert!(point_on_reference_face(Point([0.5, 0.5, 0.5, 0.0]), 6));
-        assert!(point_on_reference_face(Point([0.5, 0.5, 0.5, 1.0]), 7));
-        assert!(!point_on_reference_face(Point([0.5, 0.5, 0.5, 0.25]), 7));
-        assert!(!point_on_reference_face(Point([0.5, 0.5, 0.5, 0.5]), 8));
+        assert!(point_on_reference_face(
+            Point([0.5, 0.5, 0.0]),
+            4,
+            ReferenceCell::Hypercube
+        ));
+        assert!(point_on_reference_face(
+            Point([0.5, 0.5, 1.0]),
+            5,
+            ReferenceCell::Hypercube
+        ));
+        assert!(point_on_reference_face(
+            Point([0.5, 0.5, 0.5, 0.0]),
+            6,
+            ReferenceCell::Hypercube
+        ));
+        assert!(point_on_reference_face(
+            Point([0.5, 0.5, 0.5, 1.0]),
+            7,
+            ReferenceCell::Hypercube
+        ));
+        assert!(!point_on_reference_face(
+            Point([0.5, 0.5, 0.5, 0.25]),
+            7,
+            ReferenceCell::Hypercube
+        ));
+        assert!(!point_on_reference_face(
+            Point([0.5, 0.5, 0.5, 0.5]),
+            8,
+            ReferenceCell::Hypercube
+        ));
+    }
+
+    #[test]
+    fn simplex_reference_faces_are_lexicographic_vertex_subsets() {
+        // Triangle faces: {0,1}, {0,2}, {1,2}.
+        assert!(point_on_reference_face(
+            Point([0.5, 0.0]),
+            0,
+            ReferenceCell::Simplex
+        ));
+        assert!(point_on_reference_face(
+            Point([0.0, 0.5]),
+            1,
+            ReferenceCell::Simplex
+        ));
+        assert!(point_on_reference_face(
+            Point([0.5, 0.5]),
+            2,
+            ReferenceCell::Simplex
+        ));
+        assert!(!point_on_reference_face(
+            Point([0.5, 0.25]),
+            0,
+            ReferenceCell::Simplex
+        ));
+        // Outside the reference simplex is never on a face.
+        assert!(!point_on_reference_face(
+            Point([-0.5, 0.5]),
+            0,
+            ReferenceCell::Simplex
+        ));
+
+        // Tetrahedron faces: {0,1,2}, {0,1,3}, {0,2,3}, {1,2,3}.
+        assert!(point_on_reference_face(
+            Point([0.2, 0.2, 0.0]),
+            0,
+            ReferenceCell::Simplex
+        ));
+        assert!(point_on_reference_face(
+            Point([0.2, 0.0, 0.2]),
+            1,
+            ReferenceCell::Simplex
+        ));
+        assert!(point_on_reference_face(
+            Point([0.0, 0.2, 0.2]),
+            2,
+            ReferenceCell::Simplex
+        ));
+        assert!(point_on_reference_face(
+            Point([0.3, 0.3, 0.4]),
+            3,
+            ReferenceCell::Simplex
+        ));
+        // An interior point lies on no face.
+        for face in 0..4 {
+            assert!(!point_on_reference_face(
+                Point([0.2, 0.2, 0.2]),
+                face,
+                ReferenceCell::Simplex
+            ));
+        }
     }
 }

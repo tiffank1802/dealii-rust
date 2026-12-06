@@ -8,6 +8,7 @@ mod lagrange1d;
 mod point;
 mod quadrature;
 mod scalar;
+mod simplex_quadrature;
 mod tensor;
 
 pub use lagrange1d::*;
